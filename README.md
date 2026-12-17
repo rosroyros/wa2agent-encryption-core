@@ -39,8 +39,8 @@ Each file keeps its name from the service, with its original folder shown here. 
 | Path | Original path | What it does |
 | --- | --- | --- |
 | `connector/wacli-sealing.patch` | `patches/wacli-sealing.patch` | Seals message fields in the WhatsApp connector before they reach SQLite. A patch to upstream [wacli](https://github.com/openclaw/wacli). Some upstream functions are kept below an early `return nil` so the diff to upstream stays small. |
-| `connector/wacli-observability.patch` | `patches/wacli-observability.patch` | Connector logging and status, without message content. Applied first. |
-| `connector/wacli-presence-touch.patch` | `patches/wacli-presence-touch.patch` | Keeps the linked device marked as active. |
+| `connector/wacli-observability.patch` | `patches/wacli-observability.patch` | Connector status and error reporting for our monitoring, kept free of message content. Applied first. |
+| `connector/wacli-presence-touch.patch` | `patches/wacli-presence-touch.patch` | Marks the linked device online for a few seconds, only right after you send a message from another device. |
 | `connector/wacli-sending.patch` | `patches/wacli-sending.patch` | Optional sending, off unless switched on for a vault. |
 | `connector/wacli-media-text.patch` | `patches/wacli-media-text.patch` | Optional media text (voice-note transcripts, photo and document text), sealed in the same format. Off unless switched on for a vault. |
 | `vault/sealkey.go` | `internal/auth/sealkey.go` | Stores and checks your vault's public key. |
