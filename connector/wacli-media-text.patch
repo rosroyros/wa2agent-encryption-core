@@ -1,0 +1,1211 @@
+--- a/internal/app/sync.go
++++ b/internal/app/sync.go
+@@ -125,6 +125,11 @@
+ 	syncCtx, cancel := context.WithCancel(ctx)
+ 	defer cancel()
+ 	limits := &syncStorageLimits{app: a, opts: opts, cancel: cancel}
++	var mediaTextQueue *wa2agentMediaQueue
++	if os.Getenv("WA2AGENT_MEDIA_TEXT") == "1" && os.Getenv("WACLI_MEDIA_HOOK") != "" && a.db.MediaTextSealingReady() {
++		syncCtx, mediaTextQueue = a.startWa2agentMediaQueue(syncCtx, wa2agentMediaJobTime)
++		defer mediaTextQueue.finish()
++	}
+ 
+ 	if err := a.OpenWA(); err != nil {
+ 		return SyncResult{}, err
+@@ -185,7 +190,14 @@
+ 
+ 	ps := &syncPresence{}
+ 	handlerID, appStateRecoveries := a.addSyncEventHandler(syncCtx, opts, &messagesStored, &lastEvent, disconnected, loggedOut, staleReconnect, enqueueMedia, enqueueWebhook, limits, ps, mediaQ)
+-	defer a.wa.RemoveEventHandler(handlerID)
++	stopEventHandler := func() {
++		if mediaTextQueue != nil {
++			// WhatsApp waits for active callbacks when removing the handler.
++			mediaTextQueue.cancel()
++		}
++		a.wa.RemoveEventHandler(handlerID)
++	}
++	defer stopEventHandler()
+ 
+ 	connectionEpoch.Store(nowUTC().UnixNano())
+ 	if err := a.connectForSync(syncCtx, opts); err != nil {
+@@ -199,7 +211,7 @@
+ 		ps.mu.Lock()
+ 		ps.cleanupStarted = true
+ 		ps.mu.Unlock()
+-		a.wa.RemoveEventHandler(handlerID)
++		stopEventHandler()
+ 		// No presence subscription goes out after this device leaves.
+ 		a.presenceWatch.stopRenewal()
+ 		a.sendPresenceBounded(types.PresenceUnavailable)
+@@ -439,6 +451,7 @@
+ }
+ 
+ type messageStoreOptions struct {
++	mediaText                wa2agentMediaResult
+ 	archiveIncoming          bool
+ 	archiveObservedMS        int64
+ 	archiveSettingObservedMS int64
+@@ -567,7 +580,11 @@
+ 		displayText = store.DeletedMessageDisplayText
+ 	}
+ 
+-	if err := a.db.UpsertMessage(store.UpsertMessageParams{
++	params := store.UpsertMessageParams{
++		MediaText:                options.mediaText.Text,
++		MediaTextKind:            options.mediaText.Kind,
++		MediaTextTargetID:        options.mediaText.TargetID,
++		MediaTextPendingUntil:    options.mediaText.pendingUntil,
+ 		MentionedJIDs:            pm.MentionedJIDs,
+ 		ArchiveIncoming:          options.archiveIncoming,
+ 		ArchiveObservedMS:        options.archiveObservedMS,
+@@ -600,7 +617,14 @@
+ 		Edited:                   pm.Edited,
+ 		Revoked:                  pm.Revoked,
+ 		SkipOwnReadMark:          options.skipOwnReadMark || !ownMessageIsReply(pm),
+-	}); err != nil {
++	}
++	err := a.db.UpsertMessage(params)
++	if errors.Is(err, store.ErrMediaTextWrite) {
++		a.emitWarning("media_download_failed", "media text storage failed", nil)
++		params.MediaText, params.MediaTextKind, params.MediaTextTargetID, params.MediaTextPendingUntil = "", "", "", 0
++		err = a.db.UpsertMessage(params)
++	}
++	if err != nil {
+ 		return err
+ 	}
+ 	if err := a.storeMemberLabel(ctx, pm.Chat, senderJID, pm.MemberLabel); err != nil {
+--- a/internal/app/sync_events.go
++++ b/internal/app/sync_events.go
+@@ -682,6 +682,16 @@
+ 	}
+ 	incrementUnread := a.shouldIncrementLiveUnread(ctx, pm)
+ 	storeOptions := messageStoreOptions{archiveIncoming: incrementUnread && !pm.Edited && !archiveDisabled, archiveObservedMS: observedArchiveMS, archiveSettingObservedMS: observedSettingMS}
++	storeOptions.mediaText = a.wa2agentLiveMediaText(ctx, pm, v)
++	job := storeOptions.mediaText.job
++	if job != nil {
++		defer func() {
++			if job != nil {
++				a.finishWa2agentMediaText(ctx, *job, wa2agentMediaResult{Kind: "unavailable"})
++				a.releaseWa2agentMediaQuota(ctx, job.binary, job.env)
++			}
++		}()
++	}
+ 	stored := false
+ 	if storeOptions.archiveIncoming {
+ 		if ticket, queued := a.appStatePersist.reserveAfterPending(); queued {
+@@ -707,6 +717,10 @@
+ 	}
+ 	if err := a.storeParsedMessageForSync(ctx, pm, storeOptions, limits...); err == nil {
+ 		stored = true
++		if job != nil && wa2agentMediaQueueFrom(ctx).enqueue(ctx, *job) {
++			job = nil // The worker now owns completion and quota release.
++			a.emitOrPrint("media_text_queued", nil, "Media text queued.\n")
++		}
+ 		if incrementUnread {
+ 			a.incrementLiveUnread(ctx, pm)
+ 		}
+--- a/internal/app/sync_idle.go
++++ b/internal/app/sync_idle.go
+@@ -114,7 +114,7 @@
+ 			return a.stopLoggedOut(messagesStored)
+ 		case <-ticker.C:
+ 			last := time.Unix(0, lastEvent.Load())
+-			if time.Since(last) >= idleExit && a.SendRetries.timeToExit() == 0 {
++			if time.Since(last) >= idleExit && !wa2agentMediaPending(ctx) && a.SendRetries.timeToExit() == 0 {
+ 				a.emitOrPrint("idle_exit", map[string]any{
+ 					"idle_duration":   idleExit.String(),
+ 					"messages_synced": messagesStored.Load(),
+diff --git a/internal/app/wa2agent_media_text.go b/internal/app/wa2agent_media_text.go
+new file mode 100644
+--- /dev/null
++++ b/internal/app/wa2agent_media_text.go
+@@ -0,0 +1,362 @@
++package app
++
++import (
++	"bytes"
++	"context"
++	"crypto/rand"
++	"database/sql"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"os"
++	"os/exec"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/openclaw/wacli/internal/wa"
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/types"
++	"go.mau.fi/whatsmeow/types/events"
++)
++
++type wa2agentMediaResult struct {
++	Action       string `json:"action"`
++	Kind         string `json:"kind"`
++	Text         string `json:"text"`
++	TargetID     string `json:"target_id"`
++	pendingUntil int64
++	job          *wa2agentMediaJob
++}
++
++type wa2agentMediaDownloader interface {
++	DownloadWa2agentMedia(context.Context, *wa.Media) ([]byte, error)
++}
++
++func (a *App) wa2agentLiveMediaText(ctx context.Context, pm wa.ParsedMessage, evt *events.Message) wa2agentMediaResult {
++	var empty wa2agentMediaResult
++	if ctx.Err() != nil || wa2agentMediaQueueFrom(ctx) == nil ||
++		os.Getenv("WA2AGENT_MEDIA_TEXT") != "1" || evt.Message == nil || evt.IsViewOnce ||
++		evt.SourceWebMsg != nil || evt.UnavailableRequestID != "" || evt.RetryCount != 0 ||
++		pm.Edited || pm.Revoked || pm.ID == "" {
++		return empty
++	}
++	switch pm.Chat.Server {
++	case types.DefaultUserServer, types.HiddenUserServer, types.GroupServer:
++	default:
++		return empty
++	}
++
++	msg := evt.Message
++	association := msg.GetMessageContextInfo().GetMessageAssociation()
++	if child := msg.GetAssociatedChildMessage().GetMessage(); child != nil {
++		msg = child
++		if association == nil {
++			association = msg.GetMessageContextInfo().GetMessageAssociation()
++		}
++	}
++	var kind, mimeType, albumID string
++	var size, seconds, count uint64
++	maxSize := uint64(wa.Wa2agentMediaMax)
++	if album := msg.GetAlbumMessage(); album != nil {
++		kind, albumID = "album", pm.ID
++		count = uint64(album.GetExpectedImageCount())
++	} else if pm.Media != nil {
++		kind, mimeType, size = pm.Media.Type, pm.Media.MimeType, pm.Media.FileLength
++		switch kind {
++		case "audio":
++			seconds = uint64(msg.GetAudioMessage().GetSeconds())
++		case "image", "document":
++			maxSize = 5_000_000
++		default:
++			return empty
++		}
++		if kind != "image" && (size == 0 || size > maxSize) {
++			return empty
++		}
++		if association.GetAssociationType() == waE2E.MessageAssociation_MEDIA_ALBUM {
++			albumID = association.GetParentMessageKey().GetID()
++		}
++	} else {
++		return empty
++	}
++
++	hook := os.Getenv("WACLI_MEDIA_HOOK")
++	if hook == "" {
++		return empty
++	}
++	binary, err := exec.LookPath(hook)
++	if err != nil || !a.db.MediaTextSealingReady() {
++		return empty
++	}
++	chat := canonicalJIDString(a.canonicalStoreJID(ctx, pm.Chat))
++	if _, err := a.db.GetMessage(chat, pm.ID); !errors.Is(err, sql.ErrNoRows) {
++		return empty
++	}
++	canonicalChat := a.canonicalStoreJID(ctx, pm.Chat)
++	if canonicalChat.Server == types.DefaultUserServer {
++		// An existing LID row may predate the mapping the connector just learned.
++		lid := a.wa.ResolvePNToLID(ctx, canonicalChat)
++		if !lid.IsEmpty() {
++			if _, err := a.db.GetMessage(canonicalJIDString(lid), pm.ID); !errors.Is(err, sql.ErrNoRows) {
++				return empty
++			}
++		}
++	}
++	// A duplicate event must never release the reservation of an earlier check.
++	var reservation [16]byte
++	rand.Read(reservation[:])
++	env := []string{
++		"WACLI_MEDIA_RESERVATION=" + hex.EncodeToString(reservation[:]),
++		"WA2AGENT_MEDIA_TEXT=1",
++		"WACLI_MEDIA_CHAT=" + chat,
++		"WACLI_MEDIA_SENDER=" + a.canonicalStoreJIDString(ctx, pm.SenderJID),
++		"WACLI_MEDIA_ID=" + pm.ID,
++		"WACLI_MEDIA_TYPE=" + kind,
++		"WACLI_MEDIA_MIME=" + mimeType,
++		"WACLI_MEDIA_SIZE=" + strconv.FormatUint(size, 10),
++		"WACLI_MEDIA_SECONDS=" + strconv.FormatUint(seconds, 10),
++		"WACLI_MEDIA_TIMESTAMP=" + strconv.FormatInt(pm.Timestamp.Unix(), 10),
++		"WACLI_MEDIA_ALBUM_ID=" + albumID,
++		"WACLI_MEDIA_ALBUM_COUNT=" + strconv.FormatUint(count, 10),
++	}
++	for _, name := range []string{"WA2AGENT_MEDIA_DATA_DIR", "GEMINI_API_KEY", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"} {
++		if value, ok := os.LookupEnv(name); ok {
++			env = append(env, name+"="+value)
++		}
++	}
++
++	check, err := wa2agentRunMediaHook(ctx, binary, env, "check", nil)
++	if err != nil {
++		a.warnWa2agentMediaText(ctx)
++		// The hook may have committed before it was interrupted.
++		a.releaseWa2agentMediaQuota(ctx, binary, env)
++		return empty
++	}
++	if kind == "album" && check.Action != "download" {
++		if check.Kind == "album" && check.TargetID == "" {
++			return check
++		}
++		return empty
++	}
++	if check.Action != "download" {
++		if (check.Kind == "unavailable" && check.TargetID == "") || (kind == "image" && check.Kind == "album") {
++			return check
++		}
++		return empty
++	}
++	_, canDownload := a.wa.(wa2agentMediaDownloader)
++	if ctx.Err() != nil || !canDownload || check.TargetID != "" || size == 0 ||
++		size > maxSize {
++		a.releaseWa2agentMediaQuota(ctx, binary, env)
++		return empty
++	}
++	waitUntil := time.Now().Add(wa2agentMediaQueueWait)
++	// Replace the queue hold atomically with a fresh budget at dequeue.
++	pendingUntil := waitUntil.Unix() + 1
++	media := pm.Media
++	job := &wa2agentMediaJob{binary: binary, env: env, chat: chat, id: pm.ID, waitUntil: waitUntil, pendingUntil: pendingUntil,
++		media: wa.Media{Type: media.Type, DirectPath: media.DirectPath, FileLength: media.FileLength,
++			MediaKey: media.MediaKey, FileSHA256: media.FileSHA256, FileEncSHA256: media.FileEncSHA256}}
++	return wa2agentMediaResult{Kind: "unavailable", Text: "Media text unavailable.", pendingUntil: pendingUntil, job: job}
++}
++
++const (
++	wa2agentMediaQueueWait = 15 * time.Minute
++	wa2agentMediaJobTime   = 145 * time.Second
++)
++
++type wa2agentMediaJob struct {
++	binary, chat, id string
++	env              []string
++	waitUntil        time.Time
++	pendingUntil     int64
++	media            wa.Media
++}
++
++type wa2agentMediaQueueKey struct{}
++
++type wa2agentMediaQueue struct {
++	pending atomic.Int64
++	jobs    chan wa2agentMediaJob
++	done    chan struct{}
++	cancel  context.CancelFunc
++	mu      sync.Mutex
++	closed  bool
++}
++
++func (a *App) startWa2agentMediaQueue(parent context.Context, jobTime time.Duration) (context.Context, *wa2agentMediaQueue) {
++	ctx, cancel := context.WithCancel(parent)
++	q := &wa2agentMediaQueue{jobs: make(chan wa2agentMediaJob, 32), done: make(chan struct{}), cancel: cancel}
++	go func() {
++		defer close(q.done)
++		for job := range q.jobs {
++			a.runWa2agentMediaJob(ctx, job, jobTime)
++			q.pending.Add(-1)
++		}
++	}()
++	return context.WithValue(ctx, wa2agentMediaQueueKey{}, q), q
++}
++
++func wa2agentMediaQueueFrom(ctx context.Context) *wa2agentMediaQueue {
++	q, _ := ctx.Value(wa2agentMediaQueueKey{}).(*wa2agentMediaQueue)
++	return q
++}
++
++func wa2agentMediaPending(ctx context.Context) bool {
++	q := wa2agentMediaQueueFrom(ctx)
++	return q != nil && q.pending.Load() != 0
++}
++
++func (q *wa2agentMediaQueue) enqueue(ctx context.Context, job wa2agentMediaJob) bool {
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	if q.closed || ctx.Err() != nil {
++		return false
++	}
++	q.pending.Add(1)
++	select {
++	case q.jobs <- job:
++		return true
++	default:
++		q.pending.Add(-1)
++		return false
++	}
++}
++
++func (q *wa2agentMediaQueue) finish() {
++	q.cancel()
++	q.mu.Lock()
++	if !q.closed {
++		q.closed = true
++		close(q.jobs)
++	}
++	q.mu.Unlock()
++	<-q.done
++}
++
++func (a *App) runWa2agentMediaJob(parent context.Context, job wa2agentMediaJob, jobTime time.Duration) {
++	defer a.releaseWa2agentMediaQuota(parent, job.binary, job.env)
++	fallback := wa2agentMediaResult{Kind: "unavailable"}
++	now := time.Now()
++	if parent.Err() != nil || !now.Before(job.waitUntil) {
++		a.finishWa2agentMediaText(parent, job, fallback)
++		return
++	}
++	deadline := now.Add(jobTime)
++	ctx, cancel := context.WithDeadline(parent, deadline)
++	defer cancel()
++	canonicalChat := a.canonicalStoreJIDString(ctx, job.chat)
++	pendingUntil := deadline.Unix() + 1
++	exists, err := a.db.StartMediaText(job.chat, canonicalChat, job.id, job.pendingUntil, pendingUntil)
++	if err != nil {
++		a.warnWa2agentMediaText(ctx)
++		a.finishWa2agentMediaText(parent, job, fallback)
++		return
++	}
++	if !exists {
++		return
++	}
++	job.pendingUntil = pendingUntil
++	check, err := wa2agentRunMediaHook(ctx, job.binary, job.env, "check_download", nil)
++	if err != nil {
++		a.warnWa2agentMediaText(parent)
++		a.finishWa2agentMediaText(parent, job, fallback)
++		return
++	}
++	if check.Action != "download" {
++		a.finishWa2agentMediaText(parent, job, wa2agentMediaResult{})
++		return
++	}
++
++	exists, err = a.db.MediaTextPending(job.chat, a.canonicalStoreJIDString(ctx, job.chat), job.id, job.pendingUntil)
++	if err != nil {
++		a.warnWa2agentMediaText(ctx)
++		a.finishWa2agentMediaText(parent, job, fallback)
++		return
++	}
++	if !exists {
++		return
++	}
++	if ctx.Err() != nil {
++		a.finishWa2agentMediaText(parent, job, fallback)
++		return
++	}
++
++	downloadCtx, cancelDownload := context.WithTimeout(ctx, 15*time.Second)
++	raw, err := a.wa.(wa2agentMediaDownloader).DownloadWa2agentMedia(downloadCtx, &job.media)
++	cancelDownload()
++	defer clear(raw)
++	phase := "process"
++	if err != nil || uint64(len(raw)) != job.media.FileLength {
++		phase = "unavailable"
++		clear(raw)
++		raw = nil
++	}
++	result, err := wa2agentRunMediaHook(ctx, job.binary, job.env, phase, raw)
++	if err != nil || result.TargetID != "" || (result.Kind != "" && result.Text == "") {
++		result = fallback
++	}
++	if phase == "unavailable" || result.Kind == "unavailable" {
++		a.warnWa2agentMediaText(parent)
++	}
++	a.finishWa2agentMediaText(parent, job, result)
++}
++
++func (a *App) releaseWa2agentMediaQuota(ctx context.Context, binary string, env []string) {
++	// An interrupted job can still own a durable quota reservation.
++	if _, err := wa2agentRunMediaHook(context.WithoutCancel(ctx), binary, env, "release", nil); err != nil {
++		a.emitWarning("media_download_failed", "media quota release failed", nil)
++	}
++}
++
++func (a *App) warnWa2agentMediaText(ctx context.Context) {
++	if ctx.Err() == nil {
++		a.emitWarning("media_download_failed", "media text processing failed", nil)
++	}
++}
++
++func (a *App) finishWa2agentMediaText(ctx context.Context, job wa2agentMediaJob, result wa2agentMediaResult) {
++	if err := a.db.CompleteMediaText(job.chat, a.canonicalStoreJIDString(context.WithoutCancel(ctx), job.chat), job.id, job.pendingUntil, result.Kind, result.Text); err != nil {
++		a.emitWarning("media_download_failed", "media text storage failed", nil)
++	}
++}
++
++const wa2agentMaxHookResponse = 128 << 10
++
++type wa2agentHookOutput struct{ buffer bytes.Buffer }
++
++func (w *wa2agentHookOutput) Write(p []byte) (int, error) {
++	if len(p) > wa2agentMaxHookResponse-w.buffer.Len() {
++		return 0, errors.New("media hook response exceeds limit")
++	}
++	return w.buffer.Write(p)
++}
++
++func wa2agentRunMediaHook(ctx context.Context, binary string, env []string, phase string, raw []byte) (wa2agentMediaResult, error) {
++	timeout := 3 * time.Second
++	if phase == "process" {
++		timeout = 125 * time.Second
++	}
++	ctx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, binary, "media-text", phase)
++	cmd.Env = env
++	cmd.Stdin = bytes.NewReader(raw)
++	var out wa2agentHookOutput
++	cmd.Stdout = &out
++	cmd.WaitDelay = time.Second
++	defer func() { clear(out.buffer.Bytes()) }()
++	var result wa2agentMediaResult
++	if err := cmd.Run(); err != nil {
++		return wa2agentMediaResult{}, err
++	}
++	if out.buffer.Len() == 0 {
++		return result, nil
++	}
++	if err := json.Unmarshal(out.buffer.Bytes(), &result); err != nil {
++		return wa2agentMediaResult{}, errors.New("invalid media hook response")
++	}
++	return result, nil
++}
+diff --git a/internal/app/wa2agent_media_text_test.go b/internal/app/wa2agent_media_text_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/app/wa2agent_media_text_test.go
+@@ -0,0 +1,402 @@
++package app
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/openclaw/wacli/internal/out"
++	"github.com/openclaw/wacli/internal/store"
++	"github.com/openclaw/wacli/internal/wa"
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/types"
++	"google.golang.org/protobuf/proto"
++)
++
++type wa2agentMediaTestClient struct {
++	*fakeWA
++	downloads atomic.Int32
++}
++
++func (f *wa2agentMediaTestClient) DownloadWa2agentMedia(_ context.Context, _ *wa.Media) ([]byte, error) {
++	f.downloads.Add(1)
++	return []byte("mock"), nil
++}
++
++func TestWa2agentMediaTextLiveBoundary(t *testing.T) {
++	key := wa2agentSealTestKey(t)
++	a := newTestApp(t)
++	var eventLog bytes.Buffer
++	a.opts.Events = out.NewEventWriter(&eventLog, true)
++	fake := &wa2agentMediaTestClient{fakeWA: &fakeWA{}}
++	a.wa = fake
++	dir := t.TempDir()
++	hook := filepath.Join(dir, "hook")
++	disabled := filepath.Join(dir, "disabled")
++	started := filepath.Join(dir, "started")
++	release := filepath.Join(dir, "release")
++	if err := os.WriteFile(hook, []byte(fmt.Sprintf(`#!/bin/sh
++test "$1" = media-text || exit 1
++test -z "$WA2AGENT_SEAL_PUBKEY" || exit 1
++case "$2/$WACLI_MEDIA_ID" in
++  check/off) : > %q ;;
++  check/allowed|check_download/allowed) echo '{"action":"download"}' ;;
++  process/allowed) test "$(/bin/cat)" = mock || exit 1
++                   : > %q
++                   while ! test -e %q; do /bin/sleep 0.02; done
++                   echo '{"kind":"transcript","text":"MEDIA_TEST_UNIQUE_MARKER"}' ;;
++  check/reject_media) echo '{"kind":"album","text":"Synthetic summary"}' ;;
++  check/burst) echo '{"kind":"album","text":"Shared an album of 6 photos."}' ;;
++  check/seventh) test "$WACLI_MEDIA_SIZE" = 20000000 || exit 1
++                 echo '{"kind":"album","text":"Shared an album of 7 photos.","target_id":"burst"}' ;;
++  check/oversize) echo '{"action":"download"}' ;;
++  check/pdf-limit) test "$WACLI_MEDIA_SIZE" = 5000000 || exit 1
++                   : > %q ;;
++  check/pdf-over) : > %q ;;
++  check/album) test "$WACLI_MEDIA_ALBUM_COUNT" = 2 || exit 1
++               echo '{"kind":"album","text":"Two items"}' ;;
++esac
++`, disabled, started, release, filepath.Join(dir, "pdf-limit"), filepath.Join(dir, "pdf-over"))), 0700); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("WACLI_MEDIA_HOOK", hook)
++	chat := types.NewJID("15550000006", types.DefaultUserServer)
++	var total atomic.Int64
++	ctx, queue := a.startWa2agentMediaQueue(t.Context(), wa2agentMediaJobTime)
++	t.Cleanup(func() { queue.finish() })
++	audio := &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
++		Mimetype: proto.String("audio/ogg"), FileLength: proto.Uint64(4), Seconds: proto.Uint32(1),
++	}}
++	live := func(id string, body *waE2E.Message) {
++		t.Helper()
++		a.handleLiveSyncMessage(ctx, SyncOptions{}, wa2agentLive(chat, chat, id, time.Now(), body), &total, nil, nil)
++	}
++	t.Setenv("WA2AGENT_MEDIA_TEXT", "0")
++	live("off", audio)
++	if _, err := os.Stat(disabled); !os.IsNotExist(err) {
++		t.Fatalf("disabled media invoked hook: %v", err)
++	}
++	t.Setenv("WA2AGENT_MEDIA_TEXT", "1")
++	live("denied", audio)
++	live("allowed", audio)
++	wa2agentWaitForMedia(t, func() bool { _, err := os.Stat(started); return err == nil })
++	live("allowed", audio)
++	live("ordinary", &waE2E.Message{Conversation: proto.String("ordinary text arrives during a slow hook")})
++	if _, err := a.db.GetMessage(chat.String(), "ordinary"); err != nil {
++		t.Fatalf("ordinary text was not stored while media worker was busy: %v", err)
++	}
++	// The sync runner must keep the event handler live through at least
++	// one idle poll while a media job is still pending.
++	var lastEvent atomic.Int64
++	lastEvent.Store(time.Now().Add(-time.Minute).UnixNano())
++	exited := make(chan error, 1)
++	go func() {
++		_, err := a.runSyncUntilIdle(ctx, time.Millisecond, time.Second, SyncPresenceModeQuiet, &total, &lastEvent, nil, nil)
++		exited <- err
++	}()
++	select {
++	case err := <-exited:
++		t.Fatalf("idle sync exited with a pending media job: %v", err)
++	case <-time.After(400 * time.Millisecond):
++	}
++	if err := os.WriteFile(release, nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	live("album", &waE2E.Message{AlbumMessage: &waE2E.AlbumMessage{ExpectedImageCount: proto.Uint32(2)}})
++	live("burst", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg"), FileLength: proto.Uint64(4)}})
++	if fake.downloads.Load() != 1 {
++		t.Fatalf("downloads = %d, want one", fake.downloads.Load())
++	}
++
++	db := wa2agentSQL(t, a)
++	assertStored := func(id, wantKind, wantText string) {
++		t.Helper()
++		var sealed, kind string
++		if err := db.QueryRow("SELECT media_text, media_text_kind FROM message_media_text WHERE msg_id = ?", id).Scan(&sealed, &kind); err != nil {
++			t.Fatal(err)
++		}
++		if sealed == wantText || kind != wantKind {
++			t.Fatalf("plaintext or unexpected kind for %s", id)
++		}
++		if got, err := wa2agentOpen(key, id, sealed); err != nil || got != wantText {
++			t.Fatalf("round trip failed for %s: %v", id, err)
++		}
++	}
++	wa2agentWaitForMedia(t, func() bool {
++		pending, err := a.db.MediaTextPending(chat.String(), chat.String(), "allowed", 0)
++		return err == nil && pending
++	})
++	select {
++	case err := <-exited:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("idle sync did not exit after media finished")
++	}
++	if got := bytes.Count(eventLog.Bytes(), []byte(`"event":"media_text_queued"`)); got != 1 {
++		t.Fatalf("queued media events = %d, want one", got)
++	}
++	assertStored("allowed", "transcript", "MEDIA_TEST_UNIQUE_MARKER")
++	assertStored("album", "album", "Two items")
++	assertStored("burst", "album", "Shared an album of 6 photos.")
++
++	oversize := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
++		Mimetype: proto.String("image/jpeg"), FileLength: proto.Uint64(20_000_000),
++		Caption: proto.String("seventh photo caption"),
++	}}
++	live("seventh", oversize)
++	live("seventh", oversize)
++	live("oversize", oversize)
++	for _, tc := range []struct {
++		id      string
++		size    uint64
++		checked bool
++	}{
++		{"pdf-limit", 5_000_000, true},
++		{"pdf-over", 5_000_001, false},
++	} {
++		live(tc.id, &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
++			Mimetype: proto.String("application/pdf"), FileLength: proto.Uint64(tc.size), FileName: proto.String("synthetic.pdf"),
++		}})
++		if _, err := os.Stat(filepath.Join(dir, tc.id)); (tc.checked && err != nil) || (!tc.checked && !os.IsNotExist(err)) {
++			t.Fatalf("PDF size %d hook check = %v, want checked %t", tc.size, err, tc.checked)
++		}
++		msg, err := a.db.GetMessage(chat.String(), tc.id)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got, err := wa2agentOpen(key, tc.id, msg.Filename); err != nil || got != "synthetic.pdf" {
++			t.Fatalf("PDF filename changed: %v", err)
++		}
++	}
++	assertStored("burst", "album", "Shared an album of 7 photos.")
++	var count int
++	if err := db.QueryRow("SELECT count(*) FROM message_media_text WHERE msg_id IN ('seventh', 'oversize')").Scan(&count); err != nil || count != 0 {
++		t.Fatalf("later photos have separate media rows = %d, err=%v", count, err)
++	}
++	msg, err := a.db.GetMessage(chat.String(), "seventh")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got, err := wa2agentOpen(key, "seventh", msg.MediaCaption); err != nil || got != "seventh photo caption" {
++		t.Fatalf("later photo caption changed: %v", err)
++	}
++
++	if _, err := db.Exec(`CREATE TRIGGER reject_test_media BEFORE INSERT ON message_media_text
++		WHEN NEW.msg_id = 'reject_media' BEGIN SELECT RAISE(ABORT, 'synthetic media-only failure'); END`); err != nil {
++		t.Fatal(err)
++	}
++	live("reject_media", oversize)
++	retained, err := a.db.GetMessage(chat.String(), "reject_media")
++	if err != nil {
++		t.Fatalf("media-only failure rolled back base row: %v", err)
++	}
++	if got, err := wa2agentOpen(key, "reject_media", retained.MediaCaption); err != nil || got != "seventh photo caption" {
++		t.Fatalf("media-only failure lost base caption: %v", err)
++	}
++
++	if err := a.db.MarkMessageDeletedForMe(chat.String(), "allowed", chat.String(), false, time.Now()); err != nil {
++		t.Fatal(err)
++	}
++	live("allowed", audio)
++	if fake.downloads.Load() != 1 {
++		t.Fatal("redelivered tombstone downloaded media")
++	}
++	if err := db.QueryRow("SELECT count(*) FROM message_media_text").Scan(&count); err != nil || count != 2 {
++		t.Fatalf("media rows after deletion and replay = %d, err=%v", count, err)
++	}
++	assertStored("album", "album", "Two items")
++	assertStored("burst", "album", "Shared an album of 7 photos.")
++}
++
++func TestWa2agentMediaPendingFollowsLIDMigration(t *testing.T) {
++	key := wa2agentSealTestKey(t)
++	a := newTestApp(t)
++	lid := types.NewJID("15550000006", types.HiddenUserServer)
++	phone := types.NewJID("15550000007", types.DefaultUserServer)
++	a.wa = &fakeWA{lids: map[types.JID]types.JID{lid: phone}}
++	now := time.Now()
++	deadline := now.Add(time.Minute).Unix()
++	if err := a.db.UpsertChat(lid.String(), "dm", "", now); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.UpsertMessage(store.UpsertMessageParams{
++		ChatJID: lid.String(), MsgID: "migrate", Timestamp: now,
++		MediaText: "Media text unavailable.", MediaTextKind: "unavailable", MediaTextPendingUntil: deadline,
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.MigrateLIDToPN(lid.String(), phone.String()); err != nil {
++		t.Fatal(err)
++	}
++	pending, err := a.db.MediaTextPending(lid.String(), phone.String(), "migrate", deadline)
++	if err != nil || !pending {
++		t.Fatalf("migration lost pending media: %v", err)
++	}
++	job := wa2agentMediaJob{chat: lid.String(), id: "migrate", pendingUntil: deadline - 1}
++	a.finishWa2agentMediaText(t.Context(), job, wa2agentMediaResult{Kind: "transcript", Text: "wrong reservation"})
++	job.pendingUntil = deadline
++	a.finishWa2agentMediaText(t.Context(), job, wa2agentMediaResult{Kind: "transcript", Text: "migrated transcript"})
++	db := wa2agentSQL(t, a)
++	var sealed string
++	var pendingUntil int64
++	if err := db.QueryRow(`SELECT media_text, pending_until FROM message_media_text WHERE chat_jid = ? AND msg_id = ?`,
++		phone.String(), job.id).Scan(&sealed, &pendingUntil); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := wa2agentOpen(key, job.id, sealed); err != nil || got != "migrated transcript" || pendingUntil != 0 {
++		t.Fatalf("migrated completion failed: pending=%d err=%v", pendingUntil, err)
++	}
++}
++
++func wa2agentWaitForMedia(t *testing.T, check func() bool) {
++	t.Helper()
++	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
++		if check() {
++			return
++		}
++	}
++	t.Fatal("timed out waiting for media worker")
++}
++
++func TestWa2agentMediaQueueWaitAndExpiry(t *testing.T) {
++	key := wa2agentSealTestKey(t)
++	a := newTestApp(t)
++	fake := &wa2agentMediaTestClient{fakeWA: &fakeWA{}}
++	a.wa = fake
++	dir := t.TempDir()
++	hook := filepath.Join(dir, "hook")
++	if err := os.WriteFile(hook, []byte(`#!/bin/sh
++case "$2" in
++  check_download) echo '{"action":"download"}' ;;
++  process) : > "$TEST_MEDIA_DIR/started-$WACLI_MEDIA_ID"
++           /bin/sleep 1.2
++           echo '{"kind":"transcript","text":"slow synthetic transcript"}' ;;
++  release) : > "$TEST_MEDIA_DIR/released-$WACLI_MEDIA_ID" ;;
++esac
++`), 0700); err != nil {
++		t.Fatal(err)
++	}
++	const processingTime = 3 * time.Second
++	ctx, q := a.startWa2agentMediaQueue(t.Context(), processingTime)
++	t.Cleanup(q.finish)
++	chat := types.NewJID("15550000006", types.DefaultUserServer).String()
++	now := time.Now()
++	if err := a.db.UpsertChat(chat, "dm", "", now); err != nil {
++		t.Fatal(err)
++	}
++	enqueue := func(id string, wait time.Duration) wa2agentMediaJob {
++		t.Helper()
++		job := wa2agentMediaJob{binary: hook, chat: chat, id: id,
++			env:       []string{"TEST_MEDIA_DIR=" + dir, "WACLI_MEDIA_ID=" + id},
++			waitUntil: now.Add(wait), pendingUntil: now.Add(wait).Unix() + 1,
++			media: wa.Media{FileLength: 4}}
++		if err := a.db.UpsertMessage(store.UpsertMessageParams{
++			ChatJID: chat, MsgID: id, Timestamp: now,
++			MediaText: "Media text unavailable.", MediaTextKind: "unavailable", MediaTextPendingUntil: job.pendingUntil,
++		}); err != nil {
++			t.Fatal(err)
++		}
++		if !q.enqueue(ctx, job) {
++			t.Fatal("test job was not queued")
++		}
++		return job
++	}
++	first := enqueue("slow1", 10*time.Second)
++	wa2agentWaitForMedia(t, func() bool {
++		_, err := os.Stat(filepath.Join(dir, "started-slow1"))
++		return err == nil
++	})
++	enqueue("expired", time.Second)
++	second := enqueue("slow2", 10*time.Second)
++	enqueue("slow3", 10*time.Second)
++	db := wa2agentSQL(t, a)
++	var hold int64
++	if err := db.QueryRow("SELECT pending_until FROM message_media_text WHERE msg_id = 'slow1'").Scan(&hold); err != nil {
++		t.Fatal(err)
++	}
++	if hold <= time.Now().Unix() || hold > now.Add(processingTime+time.Second).Unix() || hold == first.pendingUntil {
++		t.Fatalf("processing hold was not shortened, got %d", hold)
++	}
++	if pending, err := a.db.MediaTextPending(chat, chat, second.id, second.pendingUntil); err != nil || !pending {
++		t.Fatalf("queue hold missing: %v", err)
++	}
++	wa2agentWaitForMedia(t, func() bool { return !wa2agentMediaPending(ctx) })
++	for _, id := range []string{"slow1", "slow2", "slow3", "expired"} {
++		var sealed, kind string
++		var pending int64
++		if err := db.QueryRow("SELECT media_text, media_text_kind, pending_until FROM message_media_text WHERE msg_id = ?", id).Scan(&sealed, &kind, &pending); err != nil {
++			t.Fatal(err)
++		}
++		text, err := wa2agentOpen(key, id, sealed)
++		wantKind, wantText := "transcript", "slow synthetic transcript"
++		if id == "expired" {
++			wantKind, wantText = "unavailable", "Media text unavailable."
++		}
++		if err != nil || pending != 0 || kind != wantKind || text != wantText {
++			t.Fatalf("job %s finished as %s, pending %d, err=%v", id, kind, pending, err)
++		}
++		if _, err := os.Stat(filepath.Join(dir, "released-"+id)); err != nil {
++			t.Fatalf("job %s did not release its reservation: %v", id, err)
++		}
++	}
++	if got := fake.downloads.Load(); got != 3 {
++		t.Fatalf("downloads = %d, want three", got)
++	}
++}
++
++func TestWa2agentMediaShutdownInterruptsSlowCheck(t *testing.T) {
++	wa2agentSealTestKey(t)
++	a := newTestApp(t)
++	fake := &wa2agentMediaTestClient{fakeWA: &fakeWA{}}
++	a.wa = fake
++	dir := t.TempDir()
++	hook, checked, refunded := filepath.Join(dir, "hook"), filepath.Join(dir, "checked"), filepath.Join(dir, "refunded")
++	if err := os.WriteFile(hook, []byte(fmt.Sprintf(`#!/bin/sh
++case "$2" in
++  check) printf '%%s' "$WACLI_MEDIA_RESERVATION" > %q
++         exec /bin/sleep 30 ;;
++  release) printf '%%s' "$WACLI_MEDIA_RESERVATION" > %q ;;
++esac
++`, checked, refunded)), 0700); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("WACLI_MEDIA_HOOK", hook)
++	t.Setenv("WA2AGENT_MEDIA_TEXT", "1")
++	ctx, q := a.startWa2agentMediaQueue(t.Context(), wa2agentMediaJobTime)
++	t.Cleanup(q.finish)
++	chat := types.NewJID("15550000006", types.DefaultUserServer)
++	msg := wa2agentLive(chat, chat, "shutdown", time.Now(), &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
++		Mimetype: proto.String("audio/ogg"), FileLength: proto.Uint64(4), Seconds: proto.Uint32(1),
++	}})
++	var total atomic.Int64
++	finished := make(chan struct{})
++	go func() {
++		defer close(finished)
++		a.handleLiveSyncMessage(ctx, SyncOptions{}, msg, &total, nil, nil)
++	}()
++	// Wait for the check to record its reservation before canceling it.
++	var token []byte
++	wa2agentWaitForMedia(t, func() bool {
++		token, _ = os.ReadFile(checked)
++		return len(token) != 0
++	})
++	q.finish()
++	select {
++	case <-finished:
++	case <-time.After(2 * time.Second):
++		t.Fatal("shutdown left the initial check running")
++	}
++	if released, err := os.ReadFile(refunded); err != nil || !bytes.Equal(released, token) {
++		t.Fatalf("canceled check did not release its own reservation: %v", err)
++	}
++	if q.enqueue(t.Context(), wa2agentMediaJob{}) || wa2agentMediaPending(ctx) || fake.downloads.Load() != 0 {
++		t.Fatal("closed queue accepted work")
++	}
++}
+--- a/internal/store/db.go
++++ b/internal/store/db.go
+@@ -131,6 +131,10 @@
+ 		}
+ 	}
+ 
++	if err := ensureMediaText(d); err != nil {
++		return err
++	}
++
+ 	if err := dropMessagesFTS(d); err != nil {
+ 		return err
+ 	}
+--- a/internal/store/messages.go
++++ b/internal/store/messages.go
+@@ -12,9 +12,15 @@
+ 	"github.com/openclaw/wacli/internal/store/storedb"
+ )
+ 
++var ErrMediaTextWrite = errors.New("media text write failed")
++
+ var ErrMessageNotTombstoned = errors.New("message is not tombstoned")
+ 
+ type UpsertMessageParams struct {
++	MediaText                string
++	MediaTextKind            string
++	MediaTextTargetID        string
++	MediaTextPendingUntil    int64
+ 	MentionedJIDs            []string
+ 	ArchiveIncoming          bool
+ 	ArchiveObservedMS        int64
+@@ -108,6 +114,15 @@
+ 	if err := sealFields(p.MsgID, &p.Text, &p.MediaCaption, &p.Filename, &p.ReactionEmoji, &buttonsJSON.String); err != nil {
+ 		return err
+ 	}
++	if p.MediaText != "" {
++		sealID := p.MsgID
++		if p.MediaTextTargetID != "" {
++			sealID = p.MediaTextTargetID
++		}
++		if err := sealFields(sealID, &p.MediaText); err != nil {
++			return ErrMediaTextWrite
++		}
++	}
+ 	p.DirectPath, p.MediaKey = "", nil // wa2agent: never store media download keys
+ 	editedTS := int64(0)
+ 	if p.Edited {
+@@ -151,7 +166,7 @@
+ 		MsgID_2:         strings.TrimSpace(p.MsgID),
+ 	}
+ 	markRead := p.marksChatRead()
+-	if !p.ArchiveIncoming && !markRead && p.MentionedJIDs == nil && !p.Edited {
++	if !p.ArchiveIncoming && !markRead && p.MentionedJIDs == nil && !p.Edited && p.MediaText == "" {
+ 		return d.q.UpsertMessage(storeCtx(), params)
+ 	}
+ 	tx, err := d.sql.Begin()
+@@ -178,6 +193,9 @@
+ 	if err := d.q.WithTx(tx).UpsertMessage(storeCtx(), params); err != nil {
+ 		return err
+ 	}
++	if err := storeMediaText(tx, p); err != nil {
++		return ErrMediaTextWrite
++	}
+ 	if err := storeMessageMentions(tx, p); err != nil {
+ 		return err
+ 	}
+--- a/internal/store/lid_migration.go
++++ b/internal/store/lid_migration.go
+@@ -503,6 +503,9 @@
+ 		return fmt.Errorf("preserve purged lid message tombstones: %w", err)
+ 	}
+ 
++	if err := migrateMediaText(tx, lidJID, pnJID); err != nil {
++		return err
++	}
+ 	if err := migrateMentionIdentity(tx, lidJID, pnJID, selectedMentions); err != nil {
+ 		return err
+ 	}
+diff --git a/internal/store/wa2agent_media_text.go b/internal/store/wa2agent_media_text.go
+new file mode 100644
+--- /dev/null
++++ b/internal/store/wa2agent_media_text.go
+@@ -0,0 +1,126 @@
++package store
++
++import "database/sql"
++
++// Keep the associated text in the same SQLite transaction and retention
++// boundary as its WhatsApp message. Triggers also cover external cleanup
++// connections that do not enable foreign keys.
++func ensureMediaText(d *DB) error {
++	_, err := d.sql.Exec(`
++		CREATE TABLE IF NOT EXISTS message_media_text (
++			chat_jid TEXT NOT NULL,
++			msg_id TEXT NOT NULL,
++			media_text TEXT NOT NULL,
++			media_text_kind TEXT NOT NULL,
++			pending_until INTEGER NOT NULL DEFAULT 0,
++			PRIMARY KEY (chat_jid, msg_id),
++			FOREIGN KEY (chat_jid, msg_id) REFERENCES messages(chat_jid, msg_id) ON DELETE CASCADE
++		);
++		CREATE TRIGGER IF NOT EXISTS wa2agent_media_text_delete
++		AFTER DELETE ON messages BEGIN
++			DELETE FROM message_media_text WHERE chat_jid = OLD.chat_jid AND msg_id = OLD.msg_id;
++		END;
++		CREATE TRIGGER IF NOT EXISTS wa2agent_media_text_tombstone
++		AFTER UPDATE OF revoked, deleted_for_me, deleted_at, payload_purged_at ON messages
++		WHEN NEW.revoked <> 0 OR NEW.deleted_for_me <> 0 OR NEW.deleted_at IS NOT NULL OR NEW.payload_purged_at IS NOT NULL
++		BEGIN
++			DELETE FROM message_media_text WHERE chat_jid = NEW.chat_jid AND msg_id = NEW.msg_id;
++		END;
++	`)
++	return err
++}
++
++func (d *DB) MediaTextSealingReady() bool {
++	_, err := sealKey()
++	return err == nil
++}
++
++// p.MediaText is already sealed by the main message writer.
++func storeMediaText(tx *sql.Tx, p UpsertMessageParams) error {
++	if p.MediaText == "" || p.Edited {
++		return nil
++	}
++	switch p.MediaTextKind {
++	case "transcript", "description", "document_text", "album", "unavailable":
++	default:
++		return nil
++	}
++	if p.MediaTextTargetID != "" {
++		// A later photo updates a summary only while both source messages
++		// remain live in this same chat. A missing summary is never recreated.
++		if p.MediaTextKind != "album" || p.MediaTextTargetID == p.MsgID {
++			return nil
++		}
++		_, err := tx.Exec(`
++			UPDATE message_media_text SET media_text = ?
++			WHERE chat_jid = ? AND msg_id = ? AND media_text_kind = 'album'
++			  AND (SELECT COUNT(*) FROM messages
++			       WHERE chat_jid = ? AND msg_id IN (?, ?) AND revoked = 0 AND deleted_for_me = 0
++			         AND deleted_at IS NULL AND payload_purged_at IS NULL) = 2
++		`, p.MediaText, p.ChatJID, p.MediaTextTargetID, p.ChatJID, p.MsgID, p.MediaTextTargetID)
++		return err
++	}
++	_, err := tx.Exec(`
++		INSERT INTO message_media_text(chat_jid, msg_id, media_text, media_text_kind, pending_until)
++		SELECT chat_jid, msg_id, ?, ?, ? FROM messages
++		WHERE chat_jid = ? AND msg_id = ? AND revoked = 0 AND deleted_for_me = 0
++		  AND deleted_at IS NULL AND payload_purged_at IS NULL
++		ON CONFLICT (chat_jid, msg_id) DO NOTHING
++	`, p.MediaText, p.MediaTextKind, p.MediaTextPendingUntil, p.ChatJID, p.MsgID)
++	return err
++}
++
++func migrateMediaText(tx *sql.Tx, lidJID, pnJID string) error {
++	_, err := tx.Exec(`
++		INSERT INTO message_media_text(chat_jid, msg_id, media_text, media_text_kind, pending_until)
++		SELECT m.chat_jid, m.msg_id, t.media_text, t.media_text_kind, t.pending_until
++		FROM message_media_text t JOIN messages m ON m.chat_jid = ? AND m.msg_id = t.msg_id
++		WHERE t.chat_jid = ? AND m.revoked = 0 AND m.deleted_for_me = 0
++		  AND m.deleted_at IS NULL AND m.payload_purged_at IS NULL
++		ON CONFLICT (chat_jid, msg_id) DO NOTHING
++	`, pnJID, lidJID)
++	return err
++}
++
++// CompleteMediaText acts only on the original pending row. Tombstone and
++// deletion triggers remove that row, so an in-flight hook cannot restore it.
++func (d *DB) CompleteMediaText(chat, canonicalChat, id string, pendingUntil int64, kind, text string) error {
++	switch kind {
++	case "":
++		_, err := d.sql.Exec(`DELETE FROM message_media_text WHERE chat_jid IN (?, ?) AND msg_id = ? AND pending_until = ?`, chat, canonicalChat, id, pendingUntil)
++		return err
++	case "unavailable":
++		_, err := d.sql.Exec(`UPDATE message_media_text SET pending_until = 0 WHERE chat_jid IN (?, ?) AND msg_id = ? AND pending_until = ?`, chat, canonicalChat, id, pendingUntil)
++		return err
++	case "transcript", "description", "document_text":
++	default:
++		return nil
++	}
++	if err := sealFields(id, &text); err != nil {
++		return err
++	}
++	_, err := d.sql.Exec(`
++		UPDATE message_media_text SET media_text = ?, media_text_kind = ?, pending_until = 0
++		WHERE chat_jid IN (?, ?) AND msg_id = ? AND pending_until = ? AND pending_until > unixepoch()
++	`, text, kind, chat, canonicalChat, id, pendingUntil)
++	return err
++}
++
++// StartMediaText replaces the queue hold with the processing deadline.
++func (d *DB) StartMediaText(chat, canonicalChat, id string, queuedUntil, processingUntil int64) (bool, error) {
++	r, err := d.sql.Exec(`UPDATE message_media_text SET pending_until = ?
++		WHERE chat_jid IN (?, ?) AND msg_id = ? AND pending_until = ? AND pending_until > unixepoch()`,
++		processingUntil, chat, canonicalChat, id, queuedUntil)
++	if err != nil {
++		return false, err
++	}
++	n, err := r.RowsAffected()
++	return n > 0, err
++}
++
++func (d *DB) MediaTextPending(chat, canonicalChat, id string, pendingUntil int64) (bool, error) {
++	var exists bool
++	err := d.sql.QueryRow(`SELECT EXISTS (SELECT 1 FROM message_media_text
++		WHERE chat_jid IN (?, ?) AND msg_id = ? AND pending_until = ?)`, chat, canonicalChat, id, pendingUntil).Scan(&exists)
++	return exists, err
++}
+diff --git a/internal/wa/wa2agent_media_text.go b/internal/wa/wa2agent_media_text.go
+new file mode 100644
+--- /dev/null
++++ b/internal/wa/wa2agent_media_text.go
+@@ -0,0 +1,53 @@
++package wa
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"errors"
++
++	"go.mau.fi/whatsmeow/util/cbcutil"
++)
++
++const Wa2agentMediaMax = 14_000_000
++
++// DownloadWa2agentMedia verifies the encrypted digest, HMAC, plaintext
++// digest and length before making bytes available to the hook.
++func (*Client) DownloadWa2agentMedia(ctx context.Context, media *Media) ([]byte, error) {
++	const overhead = maxEncryptedMediaDownloadOverhead
++	failed := errors.New("media download failed")
++	if media.FileLength == 0 || media.FileLength > Wa2agentMediaMax ||
++		len(media.MediaKey) != 32 || len(media.FileSHA256) != sha256.Size || len(media.FileEncSHA256) != sha256.Size {
++		return nil, failed
++	}
++	mt, err := MediaTypeFromString(media.Type)
++	if err != nil {
++		return nil, failed
++	}
++	url, err := directMediaURL(media.DirectPath, media.FileEncSHA256, mt)
++	if err != nil {
++		return nil, failed
++	}
++	iv, key, macKey := directMediaKeys(media.MediaKey, mt)
++	capBytes := int(media.FileLength) + overhead
++	buf := bytes.NewBuffer(make([]byte, 0, capBytes+1))
++	success := false
++	defer func() {
++		if !success {
++			clear(buf.Bytes())
++		}
++	}()
++	n, digest, mac, tag, err := downloadDirectEncrypted(ctx, url, buf, iv, macKey, int64(capBytes))
++	if err != nil || n <= mediaHMACLength || !hmac.Equal(digest, media.FileEncSHA256) || !hmac.Equal(mac[:mediaHMACLength], tag) {
++		return nil, failed
++	}
++	plain, err := cbcutil.Decrypt(key, iv, buf.Bytes()[:n-mediaHMACLength])
++	digestPlain := sha256.Sum256(plain)
++	if err != nil || uint64(len(plain)) != media.FileLength || !hmac.Equal(digestPlain[:], media.FileSHA256) {
++		return nil, failed
++	}
++	clear(buf.Bytes()[len(plain):])
++	success = true
++	return plain, nil
++}
+diff --git a/internal/wa/wa2agent_media_text_test.go b/internal/wa/wa2agent_media_text_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/wa/wa2agent_media_text_test.go
+@@ -0,0 +1,48 @@
++package wa
++
++import (
++	"bytes"
++	"io"
++	"net/http"
++	"testing"
++
++	"go.mau.fi/whatsmeow"
++)
++
++func TestWa2agentMediaDownloadAuthenticatesAndCapsBody(t *testing.T) {
++	plain := bytes.Repeat([]byte("voice"), 32)
++	key := bytes.Repeat([]byte{9}, 32)
++	encrypted, encHash, fileHash := encryptedMediaFixture(t, plain, key, whatsmeow.MediaAudio)
++	oldHTTP := directMediaHTTPClient
++	directMediaHTTPClient = &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
++		// With no announced Content-Length, the reader must use its stream cap.
++		return &http.Response{StatusCode: http.StatusOK, ContentLength: -1,
++			Body: io.NopCloser(bytes.NewReader(encrypted))}, nil
++	})}
++	t.Cleanup(func() { directMediaHTTPClient = oldHTTP })
++	client := &Client{}
++	media := Media{Type: "audio", DirectPath: "/media", MediaKey: key, FileSHA256: fileHash,
++		FileEncSHA256: encHash, FileLength: uint64(len(plain))}
++	got, err := client.DownloadWa2agentMedia(t.Context(), &media)
++	if err != nil || !bytes.Equal(got, plain) {
++		t.Fatalf("authenticated in-memory download failed: %v", err)
++	}
++	for _, tc := range []struct {
++		name   string
++		mutate func(*Media)
++	}{
++		{"wrong plaintext hash", func(m *Media) { m.FileSHA256 = make([]byte, 32) }},
++		{"wrong ciphertext hash", func(m *Media) { m.FileEncSHA256 = make([]byte, 32) }},
++		{"understated length", func(m *Media) { m.FileLength = 1 }},
++		{"overstated length", func(m *Media) { m.FileLength++ }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			bad := media
++			tc.mutate(&bad)
++			got, err := client.DownloadWa2agentMedia(t.Context(), &bad)
++			if err == nil || got != nil {
++				t.Fatal("invalid download returned bytes")
++			}
++		})
++	}
++}

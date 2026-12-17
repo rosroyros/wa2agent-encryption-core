@@ -14,7 +14,7 @@ What this does and does not cover is in [LIMITS.md](LIMITS.md). Please read it. 
 
 ## How a value is sealed
 
-The connector seals each non-empty text, caption, file name, reaction emoji, button data, location name, location address, latitude and longitude separately:
+The connector seals each non-empty text, caption, file name, reaction emoji, button data, location name, location address, latitude, longitude and media text separately:
 
 1. Make a fresh X25519 key pair for this one value.
 2. Agree a shared secret with your vault's public key (X25519).
@@ -34,21 +34,27 @@ There is no plaintext fallback. Without a valid public key, the connector refuse
 
 ## Files
 
-| Path | What it does |
-| --- | --- |
-| `connector/wacli-sealing.patch` | Seals message fields in the WhatsApp connector before they reach SQLite. A patch to upstream [wacli](https://github.com/openclaw/wacli). |
-| `vault/sealkey.go` | Stores and checks your vault's public key, and the key-replacement link. |
-| `vault/oauth.go` | Sign-in codes and tokens, and the wrapped per-assistant copy of your key. |
-| `vault/auth.go` | How the vault's sign-in database is opened and what it stores. |
-| `vault/oauth_open.go` | Opens sealed values during a signed-in assistant's request. |
-| `browser/keygen.js` | Makes your key pair in the browser and writes the key note. |
-| `browser/keystore.js` | Keeps your key in the browser's storage for your vault. |
-| `browser/connect.js` | Sends your key to your vault when you press Allow. |
-| `browser/open.js` | The reading page: opens messages in the browser. |
-| `browser/decrypt.mjs` | Opens exported or fetched messages with your private key, on your machine. |
-| `test/sealtest.go` | Shared test vectors. Its key is public on purpose and only for tests. |
+Each file keeps its name from the service, with its original folder shown here. `vault/` mixes two Go packages: `internal/auth` and `internal/web`.
 
-These files are copied from the wa2agent service at the release named in `RELEASE`. They are not a complete, buildable copy of the service.
+| Path | Original path | What it does |
+| --- | --- | --- |
+| `connector/wacli-sealing.patch` | `patches/wacli-sealing.patch` | Seals message fields in the WhatsApp connector before they reach SQLite. A patch to upstream [wacli](https://github.com/openclaw/wacli). Some upstream functions are kept below an early `return nil` so the diff to upstream stays small. |
+| `connector/wacli-media-text.patch` | `patches/wacli-media-text.patch` | Optional media text (voice-note transcripts, photo and document text), sealed in the same format. Off unless switched on for a vault. |
+| `vault/sealkey.go` | `internal/auth/sealkey.go` | Stores and checks your vault's public key. |
+| `vault/keylink.go` | `internal/auth/keylink.go` | The one-time key-replacement link. |
+| `vault/oauth.go` | `internal/auth/oauth.go` | Sign-in codes and tokens, and the wrapped per-assistant copy of your key. |
+| `vault/auth.go` | `internal/auth/auth.go` | How the vault's sign-in database is opened and what it stores. |
+| `vault/web_oauth.go` | `internal/web/oauth.go` | The Allow step, and opening sealed values during a signed-in assistant's request. |
+| `vault/web_linkmessages.go` | `internal/web/linkmessages.go` | The list of sealed fields (`sealedFields`). |
+| `vault/web_sealkey.go` | `internal/web/sealkey.go` | Key enrollment and key change from the vault page. |
+| `browser/keygen.js` | `internal/web/assets/keygen.js` | Makes your key pair in the browser and writes the key note. |
+| `browser/keystore.js` | `internal/web/assets/keystore.js` | Keeps your key in the browser's storage for your vault. |
+| `browser/connect.js` | `internal/web/assets/connect.js` | Sends your key to your vault when you press Allow. |
+| `browser/open.js` | `internal/web/assets/open.js` | The reading page: opens messages in the browser. |
+| `browser/decrypt.mjs` | `internal/web/assets/decrypt.mjs` | Opens an export, or a `get_messages` result fetched with the agent key, on your machine. Needs Node 20 or later. |
+| `test/sealtest.go` | `internal/sealtest/sealtest.go` | A public test key pair and an opener for tests. The public demo vault also uses this key. Never use it for real messages. |
+
+These files are copied unchanged from the wa2agent service at the commit named in `RELEASE`. They are not a complete, buildable copy of the service.
 
 ## Reporting a problem
 

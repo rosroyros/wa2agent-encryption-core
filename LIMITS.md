@@ -2,13 +2,13 @@
 
 We would rather you hear the limits from us.
 
-**1. Our server sees new messages as they arrive.** The connector receives each message from WhatsApp in memory and seals it right away. Code running on our server at that moment could read it. Encryption protects what is stored, not the moment of arrival.
+**1. Our server sees new messages as they arrive.** The connector receives each message from WhatsApp in memory and seals it right away. Code running on our server at that moment could read it. Encryption protects what is stored, not the moment of arrival. The same holds for messages you send through an assistant, where sending is switched on: our server sees their text.
 
-**2. Some details stay readable.** Chat names, contact and sender names and numbers, group members, times, message types, media type and file size, edit and delete flags, and which message replies to or reacts to which are stored in the clear. The service needs them to list and filter chats. The length of each sealed value is also visible.
+**2. Some details stay readable.** Chat names, contact and sender names and numbers, group members, times, message types, media type and file size, edit and delete flags, and which message replies to or reacts to which are stored in the clear. The service needs them to list and filter chats. The length of each sealed value is also visible. Exports emailed to you carry these readable details too, and pass through email providers. Location coordinates and media file hashes of messages stored before 17 December 2026 are also readable until those messages expire, 30 days after they arrive.
 
 **3. Signed-in assistants open messages on our server.** For ChatGPT, the Claude app and other assistants connected by sign-in, your vault holds a wrapped copy of your key, opened with a secret that the assistant's tokens carry. A copy of the stored vault alone is not enough. But when you press Allow, and on every request from that assistant, our server holds your private key in memory. Code running on our server then could keep it and open every stored message. The tokens also pass through our sign-in server, and the assistant's provider receives the opened messages. Reading in your browser, or with a local agent using the agent key, avoids this.
 
-Assistants connected before 17 December 2026 used sign-in codes that carried this secret in a web address. If you think such an address was recorded somewhere, disconnect and reconnect the assistant to get a fresh secret.
+Every token an assistant was ever given carries the same secret, even an expired one, until you disconnect that assistant. Assistants connected before 17 December 2026 used sign-in codes that carried this secret in a web address. If you think such an address was recorded somewhere, disconnect and reconnect the assistant to get a fresh secret.
 
 **4. Your email account is the key to your vault settings.** Signing in to your vault uses your email. Whoever controls that inbox can approve a new assistant, which can then read your chats, and can set a new key for future messages. We try to email you about every new assistant connection, approval and key change. If that email fails, the change still happens. Creating an agent key in your vault does not send an email yet.
 
@@ -25,3 +25,5 @@ Assistants connected before 17 December 2026 used sign-in codes that carried thi
 **10. Operators keep technical access to the server.** We hold the disk encryption keys for each vault and run the server. Disk encryption protects a lost disk, not against us. The per-value sealing above is what keeps stored message content away from a copy of the disk.
 
 **11. Optional media text uses Google's Gemini.** Media text (voice-note transcripts, photo descriptions and document text) is off unless it is switched on for a vault. When it is on, the vault sends that media to Google's Gemini service to make the text, and Google's terms apply to that request. The text that comes back is sealed to your key like message text.
+
+**12. A copy of the vault also holds your WhatsApp link.** The vault keeps the WhatsApp linked-device session, like any linked device. Someone with a copy of it could receive your new messages until you remove the linked device in WhatsApp (Settings, Linked devices). It does not open the messages already stored.
