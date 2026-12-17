@@ -8,7 +8,7 @@ We would rather you hear the limits from us.
 
 **3. Signed-in assistants open messages on our server.** For ChatGPT, the Claude app and other assistants connected by sign-in, your vault holds a wrapped copy of your key, opened with a secret that the assistant's tokens carry. A copy of the stored vault alone is not enough. But when you press Allow, and on every request from that assistant, our server holds your private key in memory. Code running on our server then could keep it and open every stored message. The tokens also pass through our sign-in server, and the assistant's provider receives the opened messages. Reading in your browser, or with a local agent using the agent key, avoids this.
 
-Every token an assistant was ever given carries the same secret, even an expired one, until you disconnect that assistant. Assistants connected before 17 December 2026 used sign-in codes that carried this secret in a web address. If you think such an address was recorded somewhere, disconnect and reconnect the assistant to get a fresh secret.
+Every token an assistant was ever given carries the same secret, even an expired one, until you disconnect that assistant. Assistants connected before 17 December 2026 used sign-in codes that carried this secret in a web address. If you think such an address was recorded somewhere, disconnect that assistant to stop its access, and replace your vault key so new messages are sealed to a key that was never exposed.
 
 **4. Your email account is the key to your vault settings.** Signing in to your vault uses your email. Whoever controls that inbox can approve a new assistant, which can then read your chats, and can set a new key for future messages. We try to email you about every new assistant connection, approval and key change. If that email fails, the change still happens. Creating an agent key in your vault does not send an email yet.
 
@@ -16,7 +16,7 @@ Every token an assistant was ever given carries the same secret, even an expired
 
 **6. Sealing proves secrecy, not origin.** Each sealed value is bound to its message ID, but not to its chat, field, sender or time, so values could be swapped between fields of the same message. Anyone with your public key can seal a value, so a valid seal does not prove our connector wrote it.
 
-**7. A stolen key opens old messages too.** Anyone who gets your private key can open every stored message sealed to it. Replacing the key or ending a connection protects new messages, not copies already taken.
+**7. A stolen key opens old messages too.** Anyone who gets your private key can open every stored message sealed to it. Ending an assistant connection stops that assistant's access, but new messages are still sealed to the same key. Only replacing your vault key protects new messages from a stolen key, and nothing protects copies already taken.
 
 **8. The pages that handle your key come from our server.** Your browser makes and keeps your key using pages our server sends. A changed page could read that key.
 

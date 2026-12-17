@@ -30,7 +30,7 @@ There is no plaintext fallback. Without a valid public key, the connector refuse
 | --- | --- |
 | The reading page in your browser | In this browser's storage for your vault's address, or typed in from the key note you saved. It decrypts in the browser. |
 | A local agent with the agent key | With the agent. It decrypts on your machine with `decrypt.mjs` or its own code. |
-| Any assistant connected by sign-in (ChatGPT, the Claude app, or a local agent such as Claude Code or Codex connecting by sign-in) | When you press Allow, your browser sends the private key to your vault over HTTPS. The vault stores it wrapped with a secret it does not keep once sign-in finishes; after that, only that assistant's tokens carry the secret. During that assistant's requests, the vault opens messages for it. If you approve an assistant from a browser that has no key, the vault copies the key from an assistant that is already connected. |
+| Any assistant connected by sign-in (ChatGPT, the Claude app, or a local agent such as Claude Code or Codex connecting by sign-in) | When you press Allow, your browser sends the private key to your vault over HTTPS. The vault stores it wrapped with a secret it never writes to disk; during sign-in the secret is held only in memory, and after that only that assistant's tokens carry it. During that assistant's requests, the vault opens messages for it. If you approve an assistant from a browser that has no key, the vault copies the key from an assistant that is already connected. |
 
 ## Files
 
