@@ -1,0 +1,59 @@
+# wa2agent encryption core
+
+wa2agent lets your AI assistant read the WhatsApp chats you choose. This repository holds the part of wa2agent that encrypts those messages before they are stored, and the parts that open them again for you or your assistant.
+
+We publish it so you can check our privacy claim yourself, instead of taking our word for it.
+
+## The claim
+
+> A copy of the stored vault alone can't decrypt your messages.
+
+The connector seals message content to your public key before writing it to disk. Only the matching private key opens it. A customer vault stores that private key only in wrapped form, never in the clear. (Our demo vault for app-directory reviewers is the one exception: it holds only made-up chats and a server-held test key.)
+
+What this does and does not cover is in [LIMITS.md](LIMITS.md). Please read it. It is short, and it is the honest part.
+
+## How a value is sealed
+
+The connector seals each non-empty text, caption, file name, reaction emoji, button data, location name, location address, latitude and longitude separately:
+
+1. Make a fresh X25519 key pair for this one value.
+2. Agree a shared secret with your vault's public key (X25519).
+3. Derive a 256-bit key: HKDF-SHA256, salt = the fresh public key, info = `wa2agent-e2e-v0`.
+4. Encrypt with AES-256-GCM, a random 12-byte nonce, and the message ID as associated data.
+5. Store `base64url(fresh public key [32] | nonce [12] | ciphertext + tag)`.
+
+There is no plaintext fallback. Without a valid public key, the connector refuses to store the message at all.
+
+## Where your private key lives
+
+| How you read | Where the private key is |
+| --- | --- |
+| The reading page in your browser | In this browser's storage for your vault's address, or typed in from the key note you saved. It decrypts in the browser. |
+| A local agent with the agent key | With the agent. It decrypts on your machine with `decrypt.mjs` or its own code. |
+| Any assistant connected by sign-in (ChatGPT, the Claude app, or a local agent such as Claude Code or Codex connecting by sign-in) | When you press Allow, your browser sends the private key to your vault over HTTPS. The vault stores it wrapped with a secret it does not keep once sign-in finishes; after that, only that assistant's tokens carry the secret. During that assistant's requests, the vault opens messages for it. If you approve an assistant from a browser that has no key, the vault copies the key from an assistant that is already connected. |
+
+## Files
+
+| Path | What it does |
+| --- | --- |
+| `connector/wacli-sealing.patch` | Seals message fields in the WhatsApp connector before they reach SQLite. A patch to upstream [wacli](https://github.com/openclaw/wacli). |
+| `vault/sealkey.go` | Stores and checks your vault's public key, and the key-replacement link. |
+| `vault/oauth.go` | Sign-in codes and tokens, and the wrapped per-assistant copy of your key. |
+| `vault/auth.go` | How the vault's sign-in database is opened and what it stores. |
+| `vault/oauth_open.go` | Opens sealed values during a signed-in assistant's request. |
+| `browser/keygen.js` | Makes your key pair in the browser and writes the key note. |
+| `browser/keystore.js` | Keeps your key in the browser's storage for your vault. |
+| `browser/connect.js` | Sends your key to your vault when you press Allow. |
+| `browser/open.js` | The reading page: opens messages in the browser. |
+| `browser/decrypt.mjs` | Opens exported or fetched messages with your private key, on your machine. |
+| `test/sealtest.go` | Shared test vectors. Its key is public on purpose and only for tests. |
+
+These files are copied from the wa2agent service at the release named in `RELEASE`. They are not a complete, buildable copy of the service.
+
+## Reporting a problem
+
+Email info@wa2agent.link with "Security" in the subject. We read every report.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

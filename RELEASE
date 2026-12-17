@@ -1,0 +1,7 @@
+Source: wa2agent service, main branch, commit acc7ab16 (17 December 2026).
+Live vault image: wa2agent:main-acc7ab16.
+Connector: wacli v0.28.0 with connector/wacli-sealing.patch applied.
+
+These files are copied unchanged from that commit. They are published for
+reading and review. They are not a standalone build: the rest of the service
+(sign-in, storage, MCP server, deployment) stays private.

@@ -1,0 +1,1835 @@
+diff --git a/internal/app/wa2agent_observability_test.go b/internal/app/wa2agent_observability_test.go
+index 49ee59d5..bf893956 100644
+--- a/internal/app/wa2agent_observability_test.go
++++ b/internal/app/wa2agent_observability_test.go
+@@ -20,6 +20,7 @@ import (
+ )
+ 
+ func TestWa2agentWriterFailure(t *testing.T) {
++	wa2agentSealTestKey(t)
+ 	for _, withLimits := range []bool{false, true} {
+ 		t.Run(map[bool]string{false: "without_limits", true: "with_limits"}[withLimits], func(t *testing.T) {
+ 			a := newTestApp(t)
+@@ -63,6 +64,7 @@ func TestWa2agentWriterFailure(t *testing.T) {
+ }
+ 
+ func TestWa2agentSyncWriterFailure(t *testing.T) {
++	wa2agentSealTestKey(t)
+ 	for _, mode := range []string{"live", "history"} {
+ 		t.Run(mode, func(t *testing.T) {
+ 			a := newTestApp(t)
+@@ -107,6 +109,7 @@ func (f wa2agentContactLookupFailure) GetContact(context.Context, types.JID) (ty
+ }
+ 
+ func TestWa2agentContactFailures(t *testing.T) {
++	wa2agentSealTestKey(t)
+ 	for _, code := range []string{"contact_store_failed", "contact_lookup_failed"} {
+ 		t.Run(code, func(t *testing.T) {
+ 			a := newTestApp(t)
+diff --git a/internal/app/wa2agent_sealing_test.go b/internal/app/wa2agent_sealing_test.go
+new file mode 100644
+index 0000000..6b3bac5
+--- /dev/null
++++ b/internal/app/wa2agent_sealing_test.go
+@@ -0,0 +1,1017 @@
++package app
++
++// wa2agent: shipped checks for the sealing patch. Every content-bearing event
++// goes through the real sync handlers (fake WhatsApp client), then the raw
++// store files and the process output are scanned for unique marker words.
++// Keys are generated per run; all data is synthetic.
++
++import (
++	"bytes"
++	"context"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/hkdf"
++	"crypto/rand"
++	"crypto/sha256"
++	"database/sql"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"io/fs"
++	"math"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	wout "github.com/openclaw/wacli/internal/out"
++	"github.com/openclaw/wacli/internal/store"
++	"github.com/openclaw/wacli/internal/wa"
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/proto/waAICommon"
++	"go.mau.fi/whatsmeow/proto/waCommon"
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/proto/waHistorySync"
++	"go.mau.fi/whatsmeow/proto/waWeb"
++	"go.mau.fi/whatsmeow/types"
++	"go.mau.fi/whatsmeow/types/events"
++	"google.golang.org/protobuf/proto"
++)
++
++const wa2agentSealEnv = "WA2AGENT_SEAL_PUBKEY"
++
++func TestWa2agentSkipsReceiptMetadata(t *testing.T) {
++	wa2agentSealTestKey(t)
++	a := newTestApp(t)
++	a.wa = newFakeWA()
++	ctx := context.Background()
++	chat := types.JID{User: "15550001111", Server: types.DefaultUserServer}
++	pm := wa.ParsedMessage{Chat: chat, ID: "receipt-control", FromMe: true, Text: "synthetic outgoing message", Timestamp: time.Now()}
++	if err := a.storeParsedMessageForSync(ctx, pm, messageStoreOptions{}); err != nil {
++		t.Fatal(err)
++	}
++	if m, err := a.db.GetMessage(chat.String(), pm.ID); err != nil || !m.FromMe {
++		t.Fatalf("outgoing message positive control: %+v %v", m, err)
++	}
++	for _, kind := range []types.ReceiptType{types.ReceiptTypeDelivered, types.ReceiptTypeRead, types.ReceiptTypePlayed} {
++		if _, err := a.handleOutgoingReceiptEvent(ctx, &events.Receipt{
++			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
++			MessageIDs:    []types.MessageID{pm.ID}, Type: kind, Timestamp: time.Now(),
++		}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var count int
++	if err := wa2agentSQL(t, a).QueryRow("SELECT COUNT(*) FROM message_receipts").Scan(&count); err != nil {
++		t.Fatal(err)
++	}
++	if count != 0 {
++		t.Fatalf("receipt records escape vault retention: %d", count)
++	}
++}
++
++func TestWa2agentSkipsUnusedContentCaches(t *testing.T) {
++	wa2agentSealTestKey(t)
++	a := newTestApp(t)
++	defer a.Close()
++	chat := "15550001111@s.whatsapp.net"
++	group := "15550002222@g.us"
++	base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
++	if err := a.db.UpsertChat(chat, "dm", "", base); err != nil {
++		t.Fatal(err)
++	}
++	db := wa2agentSQL(t, a)
++
++	// Positive controls prove that each zero-row check can detect a real row.
++	controls := []struct{ table, insert string }{
++		{"labels", `INSERT INTO labels VALUES('control','PRIVATE_CONTROL',0,'',0,1,0,1)`},
++		{"label_associations", `INSERT INTO label_associations VALUES('control','control@s.whatsapp.net','control',1,1)`},
++		{"group_member_labels", `INSERT INTO group_member_labels VALUES('control@g.us','control@s.whatsapp.net','PRIVATE_CONTROL',1)`},
++		{"message_mentions", `INSERT INTO message_mentions VALUES('control@s.whatsapp.net','control','["PRIVATE_CONTROL"]')`},
++		{"message_diagnostics", `INSERT INTO message_diagnostics VALUES('control@s.whatsapp.net','control','protocol','PRIVATE_CONTROL',1)`},
++		{"message_edit_history", `INSERT INTO message_edit_history(chat_jid,msg_id,version_at,replaced_at,text,media_caption,truncated) VALUES('control@s.whatsapp.net','control',1,2,'PRIVATE_CONTROL','',0)`},
++	}
++	for _, control := range controls {
++		if _, err := db.Exec(control.insert); err != nil {
++			t.Fatalf("%s positive control insert: %v", control.table, err)
++		}
++		var count int
++		if err := db.QueryRow("SELECT COUNT(*) FROM " + control.table).Scan(&count); err != nil || count != 1 {
++			t.Fatalf("%s positive control: count=%d err=%v", control.table, count, err)
++		}
++		if _, err := db.Exec("DELETE FROM " + control.table); err != nil {
++			t.Fatalf("%s positive control cleanup: %v", control.table, err)
++		}
++	}
++
++	if err := a.db.UpsertLabel(store.Label{ID: "private-list", Name: "PRIVATE_LIST_NAME", UpdatedAt: base.UnixMilli()}); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.SetLabelAssociation("private-list", chat, "edited-message", true, base.UnixMilli()); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.UpsertMemberLabel(group, chat, "PRIVATE_MEMBER_LABEL", base.UnixMilli()); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.RecordMessageDiagnostic(chat, "diagnostic", "protocol", "PRIVATE_DIAGNOSTIC_DETAIL"); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.UpsertMessage(store.UpsertMessageParams{ChatJID: chat, MsgID: "edited-message", Timestamp: base, Text: "PRIVATE_ORIGINAL_BODY", MentionedJIDs: []string{"PRIVATE_MENTION_TEXT"}}); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.UpsertMessage(store.UpsertMessageParams{ChatJID: chat, MsgID: "edited-message", Timestamp: base.Add(time.Minute), Text: "PRIVATE_EDITED_BODY", Edited: true}); err != nil {
++		t.Fatal(err)
++	}
++
++	for _, table := range []string{"labels", "label_associations", "group_member_labels", "message_mentions", "message_diagnostics", "message_edit_history"} {
++		var count int
++		if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
++			t.Fatalf("%s positive control missing: %v", table, err)
++		}
++		if count != 0 {
++			t.Fatalf("unused content escaped wa2agent retention through %s: %d", table, count)
++		}
++	}
++}
++
++func TestWa2agentSealedRedeliveryKeepsIncomingTimestamp(t *testing.T) {
++	wa2agentSealTestKey(t)
++	a := newTestApp(t)
++	defer a.Close()
++	chat := "15550001111@s.whatsapp.net"
++	base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
++	if err := a.db.UpsertChat(chat, "dm", "", base); err != nil {
++		t.Fatal(err)
++	}
++	write := func(id string, at time.Time, text string, fromMe bool) {
++		t.Helper()
++		if err := a.db.UpsertMessage(store.UpsertMessageParams{ChatJID: chat, MsgID: id, Timestamp: at, Text: text, FromMe: fromMe}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	readTimes := func(id string) (int64, int64) {
++		t.Helper()
++		var ts, contentTS int64
++		if err := wa2agentSQL(t, a).QueryRow(`SELECT ts,content_ts FROM messages WHERE chat_jid=? AND msg_id=?`, chat, id).Scan(&ts, &contentTS); err != nil {
++			t.Fatal(err)
++		}
++		return ts, contentTS
++	}
++
++	write("incoming-retry", base, "SAME_PRIVATE_BODY", false)
++	write("incoming-retry", base.Add(2*time.Hour), "SAME_PRIVATE_BODY", false)
++	if ts, contentTS := readTimes("incoming-retry"); ts != base.Unix() || contentTS != base.Add(2*time.Hour).Unix() {
++		t.Fatalf("incoming retry times=(%d,%d), want=(%d,%d)", ts, contentTS, base.Unix(), base.Add(2*time.Hour).Unix())
++	}
++
++	write("placeholder", base, "", false)
++	write("placeholder", base.Add(time.Hour), "LATE_PRIVATE_BODY", false)
++	if ts, _ := readTimes("placeholder"); ts != base.Add(time.Hour).Unix() {
++		t.Fatalf("placeholder upgrade ts=%d, want=%d", ts, base.Add(time.Hour).Unix())
++	}
++
++	write("own-copy", base, "SENT_PRIVATE_BODY", true)
++	write("own-copy", base.Add(time.Hour), "SENT_PRIVATE_BODY", true)
++	if ts, _ := readTimes("own-copy"); ts != base.Add(time.Hour).Unix() {
++		t.Fatalf("sender-owned copy ts=%d, want=%d", ts, base.Add(time.Hour).Unix())
++	}
++}
++
++func TestWa2agentExplicitEditSealsText(t *testing.T) {
++	priv := wa2agentSealTestKey(t)
++	a := newTestApp(t)
++	defer a.Close()
++	chat := "15550001111@s.whatsapp.net"
++	if err := a.db.UpsertChat(chat, "dm", "", time.Now()); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.UpsertMessage(store.UpsertMessageParams{ChatJID: chat, MsgID: "explicit-edit", Timestamp: time.Now(), Text: "ORIGINAL_PRIVATE_BODY"}); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.db.UpdateMessageText(chat, "explicit-edit", "EXPLICIT_PRIVATE_EDIT"); err != nil {
++		t.Fatal(err)
++	}
++	var sealed, display string
++	if err := wa2agentSQL(t, a).QueryRow(`SELECT text,COALESCE(display_text,'') FROM messages WHERE chat_jid=? AND msg_id=?`, chat, "explicit-edit").Scan(&sealed, &display); err != nil {
++		t.Fatal(err)
++	}
++	if display != "" || strings.Contains(sealed, "EXPLICIT_PRIVATE_EDIT") {
++		t.Fatalf("explicit edit was not sealed: display=%q text=%q", display, sealed)
++	}
++	if plain, err := wa2agentOpen(priv, "explicit-edit", sealed); err != nil || plain != "EXPLICIT_PRIVATE_EDIT" {
++		t.Fatalf("explicit edit round trip: plain=%q err=%v", plain, err)
++	}
++	os.Unsetenv(wa2agentSealEnv)
++	if err := a.db.UpdateMessageText(chat, "explicit-edit", "MUST_NOT_BE_STORED"); err == nil || !strings.Contains(err.Error(), wa2agentSealEnv) {
++		t.Fatalf("explicit edit without key: %v", err)
++	}
++}
++
++// wa2agentSealTestKey generates a test-only key pair and exposes its public
++// half to the writer for the duration of the test.
++func wa2agentSealTestKey(t *testing.T) *ecdh.PrivateKey {
++	t.Helper()
++	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(wa2agentSealEnv, base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()))
++	return priv
++}
++
++// wa2agentOpen is the reader side of the seal: the inverse of store.sealFields.
++func wa2agentOpen(priv *ecdh.PrivateKey, msgID, sealed string) (string, error) {
++	data, err := base64.RawURLEncoding.DecodeString(sealed)
++	if err != nil {
++		return "", err
++	}
++	if len(data) < 32+12+16 {
++		return "", errors.New("sealed value too short")
++	}
++	ephPub, err := ecdh.X25519().NewPublicKey(data[:32])
++	if err != nil {
++		return "", err
++	}
++	shared, err := priv.ECDH(ephPub)
++	if err != nil {
++		return "", err
++	}
++	key, err := hkdf.Key(sha256.New, shared, data[:32], "wa2agent-e2e-v0", 32)
++	if err != nil {
++		return "", err
++	}
++	block, err := aes.NewCipher(key)
++	if err != nil {
++		return "", err
++	}
++	gcm, err := cipher.NewGCM(block)
++	if err != nil {
++		return "", err
++	}
++	plain, err := gcm.Open(nil, data[32:44], data[44:], []byte(msgID))
++	return string(plain), err
++}
++
++// wa2agentMarker is one unique value placed in one field of the traffic.
++type wa2agentMarker struct {
++	label      string   // text marker, or a name for a byte pattern
++	field      string   // where upstream would store it
++	pattern    []byte   // raw bytes; otherwise use the label or coordinate
++	coordinate *float64 // REAL's on-disk bytes, plus its text form
++	// Round trip: the sealed value in keptCol ("table.column") at (chat, msgID)
++	// must open to contain the label. dropped: never stored, not even sealed.
++	// Neither (deleted content): not asserted either way.
++	keptCol     string
++	chat, msgID string
++	dropped     bool
++	exact       string // when set, the opened value must equal it exactly
++}
++
++// wa2agentForms returns every encoding the scanner looks for.
++func wa2agentForms(m wa2agentMarker) map[string][]byte {
++	if m.coordinate != nil {
++		return map[string][]byte{
++			"sqlite-real": binary.BigEndian.AppendUint64(nil, math.Float64bits(*m.coordinate)),
++			"decimal":     []byte(m.exact),
++		}
++	}
++	if b := m.pattern; b != nil {
++		return map[string][]byte{
++			"bytes": b, "bytes-prefix8": b[:8],
++			"hex": []byte(hex.EncodeToString(b)), "HEX": []byte(strings.ToUpper(hex.EncodeToString(b))),
++			"base64": []byte(base64.StdEncoding.EncodeToString(b)[:40]), "base64url": []byte(base64.RawURLEncoding.EncodeToString(b)[:40]),
++		}
++	}
++	return map[string][]byte{"text": []byte(m.label), "upper": []byte(strings.ToUpper(m.label)), "prefix8": []byte(m.label[:8])}
++}
++
++// wa2agentScan reports every marker form found in the given blobs.
++func wa2agentScan(blobs map[string][]byte, markers []wa2agentMarker) []string {
++	var hits []string
++	for name, data := range blobs {
++		for _, m := range markers {
++			for form, p := range wa2agentForms(m) {
++				if bytes.Contains(data, p) {
++					hits = append(hits, fmt.Sprintf("%s (%s) in %s [%s]", m.label, m.field, name, form))
++				}
++			}
++		}
++	}
++	sort.Strings(hits)
++	return hits
++}
++
++// wa2agentReadTree reads every regular file under dir. No files is an error:
++// a scan of nothing proves nothing.
++func wa2agentReadTree(t *testing.T, dir, snapshot string) map[string][]byte {
++	t.Helper()
++	blobs := map[string][]byte{}
++	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
++		if err != nil || d.IsDir() {
++			return err
++		}
++		b, err := os.ReadFile(path)
++		if err != nil {
++			return err
++		}
++		rel, err := filepath.Rel(dir, path)
++		if err != nil {
++			return err
++		}
++		blobs[snapshot+"/"+rel] = b
++		return nil
++	})
++	if err != nil {
++		t.Fatalf("read %s: %v", dir, err)
++	}
++	if len(blobs) == 0 {
++		t.Fatalf("no files to scan in %s", dir)
++	}
++	return blobs
++}
++
++// wa2agentSQL opens a second connection to the app's message store.
++func wa2agentSQL(t *testing.T, a *App) *sql.DB {
++	t.Helper()
++	db, err := sql.Open("sqlite3", filepath.Join(a.StoreDir(), "wacli.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { db.Close() })
++	return db
++}
++
++func wa2agentLive(chat, sender types.JID, id string, ts time.Time, m *waE2E.Message) *events.Message {
++	return &events.Message{
++		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: sender}, ID: id, Timestamp: ts},
++		Message: m,
++	}
++}
++
++// wa2agentDriveTraffic sends one unique marker per content field through the
++// real live, history, edit, revoke, delete-for-me and LID-migration handlers.
++func wa2agentDriveTraffic(t *testing.T, storeDir string, eventsOut io.Writer) (*App, []wa2agentMarker) {
++	t.Helper()
++	opts := Options{StoreDir: storeDir}
++	if eventsOut != nil {
++		opts.Events = wout.NewEventWriter(eventsOut, true)
++	}
++	a, err := New(opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f := newFakeWA()
++	a.wa = f
++	ctx := context.Background()
++	var stored, lastEvent atomic.Int64
++	chat := types.JID{User: "15550001111", Server: types.DefaultUserServer}
++	cs := chat.String()
++	base := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
++	step := 0
++	next := func() time.Time { step++; return base.Add(time.Duration(step) * time.Minute) }
++	var markers []wa2agentMarker
++	keep := func(label, field, col, c, id string) string {
++		markers = append(markers, wa2agentMarker{label: label, field: field, keptCol: col, chat: c, msgID: id})
++		return label
++	}
++	drop := func(label, field string) string {
++		markers = append(markers, wa2agentMarker{label: label, field: field, dropped: true})
++		return label
++	}
++	either := func(label, field string) string {
++		markers = append(markers, wa2agentMarker{label: label, field: field})
++		return label
++	}
++	dropBytes := func(label, field string, b []byte) []byte {
++		markers = append(markers, wa2agentMarker{label: label, field: field, pattern: b, dropped: true})
++		return b
++	}
++	mediaKey := func(id string) []byte { h := sha256.Sum256([]byte("zqmk-mediakey-" + id)); return h[:] }
++	fileHash := func(field, id string) []byte {
++		h := sha256.Sum256([]byte("zqmk-" + field + "-" + id))
++		return dropBytes(field+":"+id, "messages."+field, h[:])
++	}
++	coordinate := func(field, id string, value float64) *float64 {
++		col := "message_locations." + field
++		markers = append(markers, wa2agentMarker{
++			label: field + ":" + id, field: col, keptCol: col, chat: cs, msgID: id,
++			exact: strconv.FormatFloat(value, 'g', -1, 64), coordinate: &value,
++		})
++		return &value
++	}
++	voteHash := func(option string) {
++		h := sha256.Sum256([]byte(option))
++		dropBytes("votehash:"+option, "poll_votes.selected_options_json", h[:])
++	}
++	live := func(id string, m *waE2E.Message) {
++		t.Helper()
++		a.handleLiveSyncMessage(ctx, SyncOptions{}, wa2agentLive(chat, chat, id, next(), m), &stored, nil, nil)
++	}
++	mustRow := func(c types.JID, id string) {
++		t.Helper()
++		if _, err := a.db.GetMessage(c.String(), id); err != nil {
++			t.Fatalf("message %s not stored: %v", id, err)
++		}
++	}
++
++	live("s01", &waE2E.Message{Conversation: proto.String(keep("zqmk01text", "messages.text", "messages.text", cs, "s01"))})
++	mustRow(chat, "s01")
++	live("s02", &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
++		Text: proto.String(keep("zqmk02reply", "messages.text", "messages.text", cs, "s02")),
++		ContextInfo: &waE2E.ContextInfo{
++			StanzaID:      proto.String("s01"),
++			Participant:   proto.String(cs),
++			QuotedMessage: &waE2E.Message{Conversation: proto.String(drop("zqmk03quote", "messages.display_text (quoted)"))},
++		},
++	}})
++	mustRow(chat, "s02")
++	live("s03", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
++		Caption:  proto.String(keep("zqmk04caption", "messages.media_caption", "messages.media_caption", cs, "s03")),
++		Mimetype: proto.String("image/jpeg"),
++	}})
++	mustRow(chat, "s03")
++	live("s04", &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
++		FileName: proto.String(keep("zqmk05filename", "messages.filename", "messages.filename", cs, "s04") + ".pdf"),
++		Mimetype: proto.String("application/pdf"),
++	}})
++	mustRow(chat, "s04")
++	live("s05", &waE2E.Message{Conversation: proto.String(keep("zqmk06reacttarget", "messages.text", "messages.text", cs, "s05"))})
++	live("s06", &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
++		Key:  &waCommon.MessageKey{ID: proto.String("s05"), RemoteJID: proto.String(cs)},
++		Text: proto.String(keep("zqmk07reaction", "messages.reaction_emoji", "messages.reaction_emoji", cs, "s06")),
++	}})
++	mustRow(chat, "s06")
++	live("s07", &waE2E.Message{Conversation: proto.String(drop("zqmk08preedit", "messages.text (before edit)"))})
++	live("s07e", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
++		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
++		Key:           &waCommon.MessageKey{ID: proto.String("s07"), RemoteJID: proto.String(cs)},
++		EditedMessage: &waE2E.Message{Conversation: proto.String(keep("zqmk09edited", "messages.text (edit)", "messages.text", cs, "s07"))},
++	}})
++	if m, err := a.db.GetMessage(cs, "s07"); err != nil || !m.Edited {
++		t.Fatalf("edit not applied: %+v %v", m, err)
++	}
++	live("s08", &waE2E.Message{Conversation: proto.String(either("zqmk10revoked", "messages.text (revoked)"))})
++	live("s08r", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
++		Type: waE2E.ProtocolMessage_REVOKE.Enum(),
++		Key:  &waCommon.MessageKey{ID: proto.String("s08"), RemoteJID: proto.String(cs)},
++	}})
++	if m, err := a.db.GetMessage(cs, "s08"); err != nil || !m.Revoked {
++		t.Fatalf("revoke not applied: %+v %v", m, err)
++	}
++	live("s09", &waE2E.Message{Conversation: proto.String(either("zqmk11deleteforme", "messages.text (deleted for me)"))})
++	if err := a.handleDeleteForMeEvent(ctx, &events.DeleteForMe{ChatJID: chat, MessageID: "s09", Timestamp: next()}); err != nil {
++		t.Fatal(err)
++	}
++	if m, err := a.db.GetMessage(cs, "s09"); err != nil || !m.DeletedForMe {
++		t.Fatalf("delete-for-me not applied: %+v %v", m, err)
++	}
++	live("s10", &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
++		DegreesLatitude:  coordinate("latitude", "s10", 52.512345678901),
++		DegreesLongitude: coordinate("longitude", "s10", -13.412345678901),
++		Name:             proto.String(keep("zqmk12locname", "message_locations.name", "message_locations.name", cs, "s10")),
++		Address:          proto.String(keep("zqmk13locaddress", "message_locations.address", "message_locations.address", cs, "s10")),
++	}})
++	if _, err := a.db.GetMessageLocation(cs, "s10"); err != nil {
++		t.Fatalf("location not stored: %v", err)
++	}
++	live("s28", &waE2E.Message{LiveLocationMessage: &waE2E.LiveLocationMessage{
++		DegreesLatitude:  coordinate("latitude", "s28", -1.234567890123),
++		DegreesLongitude: coordinate("longitude", "s28", 104.123456789012),
++	}})
++	if loc, err := a.db.GetMessageLocation(cs, "s28"); err != nil || !loc.IsLive {
++		t.Fatalf("live location not stored: %v", err)
++	}
++	// Polls: the question is kept as sealed message text; options, added
++	// options and votes (option hashes) are never stored.
++	live("s11", &waE2E.Message{PollCreationMessageV3: &waE2E.PollCreationMessage{
++		Name: proto.String(keep("zqmk14pollq", "messages.text (poll question)", "messages.text", cs, "s11")),
++		Options: []*waE2E.PollCreationMessage_Option{
++			{OptionName: proto.String(drop("zqmk15pollopta", "polls.options_json"))},
++			{OptionName: proto.String(drop("zqmk16polloptb", "polls.options_json"))},
++		},
++		SelectableOptionsCount: proto.Uint32(2),
++	}})
++	mustRow(chat, "s11")
++	votes := map[string][]string{}
++	f.decryptPollVoteFunc = func(evt *events.Message) (*waE2E.PollVoteMessage, error) {
++		sel, ok := votes[evt.Info.ID]
++		if !ok {
++			return nil, fmt.Errorf("no synthetic vote for %s", evt.Info.ID)
++		}
++		return &waE2E.PollVoteMessage{SelectedOptions: whatsmeow.HashPollOptions(sel)}, nil
++	}
++	live("s13", &waE2E.Message{PollAddOptionMessage: &waE2E.PollAddOptionMessage{
++		PollCreationMessageKey: &waCommon.MessageKey{ID: proto.String("s11"), RemoteJID: proto.String(cs)},
++		AddOption:              &waE2E.PollCreationMessage_Option{OptionName: proto.String(drop("zqmk17polladded", "polls.options_json (added)"))},
++	}})
++	f.decryptSecretFunc = func(_ *events.Message) (*waE2E.Message, error) {
++		return &waE2E.Message{PollAddOptionMessage: &waE2E.PollAddOptionMessage{
++			AddOption: &waE2E.PollCreationMessage_Option{OptionName: proto.String("zqmk26pollsecretadd")},
++		}}, nil
++	}
++	drop("zqmk26pollsecretadd", "polls.options_json (encrypted add)")
++	live("s13s", &waE2E.Message{SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
++		TargetMessageKey: &waCommon.MessageKey{ID: proto.String("s11"), RemoteJID: proto.String(cs)},
++		SecretEncType:    waE2E.SecretEncryptedMessage_POLL_ADD_OPTION.Enum(),
++	}})
++	vote := func(c, v types.JID, pollID, id string, sel ...string) {
++		t.Helper()
++		votes[id] = sel
++		a.handleLiveSyncMessage(ctx, SyncOptions{}, livePollVote(c, v, next(), pollID, id), &stored, nil, nil)
++		mustRow(c, id)
++	}
++	vote(chat, types.JID{User: "15550002222", Server: types.DefaultUserServer}, "s11", "s12", "zqmk15pollopta")
++	vote(chat, types.JID{User: "15550005555", Server: types.DefaultUserServer}, "s11", "s12b", "zqmk16polloptb", "zqmk17polladded")
++	vote(chat, types.JID{User: "15550006666", Server: types.DefaultUserServer}, "s11", "s12u", "zqmk30unknownopt")
++	for _, o := range []string{"zqmk15pollopta", "zqmk16polloptb", "zqmk17polladded", "zqmk30unknownopt"} {
++		voteHash(o)
++	}
++	a.handleLiveSyncMessage(ctx, SyncOptions{}, wa2agentLive(types.StatusBroadcastJID, chat, "s14", next(),
++		&waE2E.Message{Conversation: proto.String(drop("zqmk18status", "status_messages.text"))}), &stored, nil, nil)
++	live("s15", &waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{
++		ContentText: proto.String(keep("zqmk19btnbody", "messages.text (buttons)", "messages.text", cs, "s15")),
++		Buttons: []*waE2E.ButtonsMessage_Button{{
++			ButtonID:   proto.String("b1"),
++			ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String(keep("zqmk20btnlabel", "messages.buttons", "messages.buttons", cs, "s15"))},
++		}},
++	}})
++	mustRow(chat, "s15")
++	media := func(id, tag string) (string, []byte) {
++		return "/v/t62.7118-24/" + drop("zqmk3"+tag+"dp", "messages.direct_path") + "/abc.enc?ccb=11-4",
++			dropBytes("mediakey:"+id, "messages.media_key", mediaKey(id))
++	}
++	dp, key := media("s20", "1img")
++	live("s20", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
++		Mimetype: proto.String("image/jpeg"), DirectPath: proto.String(dp), MediaKey: key,
++		FileSHA256: fileHash("file_sha256", "s20"), FileEncSHA256: fileHash("file_enc_sha256", "s20"), FileLength: proto.Uint64(123456),
++	}})
++	dp, key = media("s21", "2ptt")
++	live("s21", &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
++		Mimetype: proto.String("audio/ogg; codecs=opus"), PTT: proto.Bool(true), Seconds: proto.Uint32(7),
++		DirectPath: proto.String(dp), MediaKey: key,
++		FileSHA256: fileHash("file_sha256", "s21"), FileEncSHA256: fileHash("file_enc_sha256", "s21"), FileLength: proto.Uint64(23456),
++	}})
++	dp, key = media("s22", "3doc")
++	live("s22", &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
++		Mimetype:   proto.String("application/pdf"),
++		FileName:   proto.String(keep("zqmk36docname", "messages.filename (media)", "messages.filename", cs, "s22") + ".pdf"),
++		DirectPath: proto.String(dp), MediaKey: key,
++		FileSHA256: fileHash("file_sha256", "s22"), FileEncSHA256: fileHash("file_enc_sha256", "s22"), FileLength: proto.Uint64(34567),
++	}})
++	for _, id := range []string{"s20", "s21", "s22"} {
++		if m, err := a.db.GetMessage(cs, id); err != nil || m.MediaType == "" {
++			t.Fatalf("media message %s not stored with media type: %+v %v", id, m, err)
++		}
++	}
++	// The sealed value equals what upstream stores: trimmed like nullString,
++	// with inner spaces, non-Latin text and emoji unchanged.
++	trimmed := "zqmk40exact \u2713  \u05e9\u05dc\u05d5\u05dd \U0001F642"
++	markers = append(markers, wa2agentMarker{label: "zqmk40exact", field: "messages.text (exact value)", keptCol: "messages.text", chat: cs, msgID: "s23", exact: trimmed})
++	live("s23", &waE2E.Message{Conversation: proto.String(" \n zqmk40exact \u2713  \u05e9\u05dc\u05d5\u05dd \U0001F642 \t")})
++	// A blank value stays empty, as upstream stores it.
++	live("s24", &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(" \t "), ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("s23"), Participant: proto.String(cs)}}})
++	if m, err := a.db.GetMessage(cs, "s24"); err != nil || m.Text != "" {
++		t.Fatalf("blank text not stored empty: %+v %v", m, err)
++	}
++	mustRow(chat, "s23")
++	// The current pin decodes grouped iPhone contact fields, wrapped history, and
++	// round video notes. Vary those inputs; the earlier fixtures kept them absent.
++	live("s25", &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
++		Vcard: proto.String("BEGIN:VCARD\nitem1.FN:" + keep("zqmk41groupname", "messages.text (grouped contact name)", "messages.text", cs, "s25") +
++			"\nitem1.TEL:" + keep("zqmk42groupphone", "messages.text (grouped contact phone)", "messages.text", cs, "s25") + "\nEND:VCARD"),
++	}})
++	mustRow(chat, "s25")
++	live("s26", &waE2E.Message{RichResponseMessage: &waE2E.AIRichResponseMessage{
++		UnifiedResponse: &waAICommon.AIRichResponseUnifiedResponse{Data: []byte(`{"sections":[{"view_model":{"__typename":"GenAIVStackLayoutViewModel","primitives":[{"__typename":"GenAIMarkdownTextUXPrimitive","text":"zqmk47richresponse"}]}}]}`)},
++	}})
++	markers = append(markers, wa2agentMarker{label: "zqmk47richresponse", field: "messages.text (rich response)", keptCol: "messages.text", chat: cs, msgID: "s26"})
++	mustRow(chat, "s26")
++	dp, key = media("s27", "8business")
++	live("s27", &waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{
++		ContentText: proto.String(keep("zqmk48businessbody", "messages.text (business header)", "messages.text", cs, "s27")),
++		Header: &waE2E.ButtonsMessage_DocumentMessage{DocumentMessage: &waE2E.DocumentMessage{
++			Caption:  proto.String(keep("zqmk49businesscaption", "messages.media_caption (business header)", "messages.media_caption", cs, "s27")),
++			FileName: proto.String(keep("zqmk50businessfilename", "messages.filename (business header)", "messages.filename", cs, "s27") + ".pdf"),
++			Mimetype: proto.String("application/pdf"), DirectPath: proto.String(dp), MediaKey: key,
++		}},
++	}})
++	mustRow(chat, "s27")
++
++	hist := func(id string, ts time.Time, m *waE2E.Message) *waHistorySync.HistorySyncMsg {
++		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
++			Key:              &waCommon.MessageKey{RemoteJID: proto.String(cs), FromMe: proto.Bool(false), ID: proto.String(id)},
++			MessageTimestamp: proto.Uint64(uint64(ts.Unix())),
++			Message:          m,
++		}}
++	}
++	a.handleHistorySync(ctx, SyncOptions{}, &events.HistorySync{Data: &waHistorySync.HistorySync{
++		SyncType: waHistorySync.HistorySync_FULL.Enum(),
++		Conversations: []*waHistorySync.Conversation{{
++			ID: proto.String(cs),
++			Messages: []*waHistorySync.HistorySyncMsg{
++				hist("h06", base.Add(-25*time.Minute), &waE2E.Message{EphemeralMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{
++					Conversation: proto.String(keep("zqmk43wrappedtext", "messages.text (wrapped history)", "messages.text", cs, "h06")),
++				}}}),
++				hist("h07", base.Add(-24*time.Minute), &waE2E.Message{EphemeralMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{PtvMessage: &waE2E.VideoMessage{
++					Caption:    proto.String(keep("zqmk44ptvcaption", "messages.media_caption (round video)", "messages.media_caption", cs, "h07")),
++					Mimetype:   proto.String("video/mp4"),
++					DirectPath: proto.String("/v/" + drop("zqmk45ptvpath", "messages.direct_path (round video)")),
++					MediaKey:   dropBytes("mediakey:h07", "messages.media_key (round video)", mediaKey("h07")),
++					ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("s01"), Participant: proto.String(cs),
++						QuotedMessage: &waE2E.Message{Conversation: proto.String(drop("zqmk46ptvquote", "messages.display_text (round video quote)"))}},
++				}}}}),
++				hist("h01", base.Add(-3*time.Hour), &waE2E.Message{Conversation: proto.String(keep("zqmk21histtext", "messages.text (history)", "messages.text", cs, "h01"))}),
++				hist("h02", base.Add(-2*time.Hour), &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(keep("zqmk22histcaption", "messages.media_caption (history)", "messages.media_caption", cs, "h02")), Mimetype: proto.String("image/jpeg")}}),
++				hist("h03", base.Add(-1*time.Hour), &waE2E.Message{PollCreationMessageV3: &waE2E.PollCreationMessage{
++					Name:    proto.String(keep("zqmk23histpollq", "messages.text (history poll)", "messages.text", cs, "h03")),
++					Options: []*waE2E.PollCreationMessage_Option{{OptionName: proto.String(drop("zqmk24histpollopt", "polls.options_json (history)"))}},
++				}}),
++				hist("h04", base.Add(-30*time.Minute), &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
++					Mimetype:   proto.String("image/jpeg"),
++					DirectPath: proto.String("/v/t62.7118-24/" + drop("zqmk34histdp", "messages.direct_path (history)") + "/x.enc"),
++					MediaKey:   dropBytes("mediakey:h04", "messages.media_key (history)", mediaKey("h04")),
++					FileSHA256: fileHash("file_sha256", "h04"), FileEncSHA256: fileHash("file_enc_sha256", "h04"), FileLength: proto.Uint64(4567),
++				}}),
++			},
++		}},
++	}}, &stored, &lastEvent, nil)
++	for _, id := range []string{"h01", "h02", "h03", "h04", "h06", "h07"} {
++		mustRow(chat, id)
++	}
++	votes["h05"] = []string{"zqmk24histpollopt"}
++	voteHash("zqmk24histpollopt")
++	a.handleHistorySync(ctx, SyncOptions{}, historySyncWithPollVote(chat, chat, base.Add(-20*time.Minute), "h03", "h05"), &stored, &lastEvent, nil)
++	mustRow(chat, "h05")
++
++	// A LID chat stored before its phone number is known, then migrated.
++	lid := types.JID{User: "999000111222", Server: types.HiddenUserServer}
++	pn := types.JID{User: "15550003333", Server: types.DefaultUserServer}
++	ps := pn.String()
++	liveLID := func(id string, m *waE2E.Message) {
++		t.Helper()
++		a.handleLiveSyncMessage(ctx, SyncOptions{}, wa2agentLive(lid, lid, id, next(), m), &stored, nil, nil)
++		mustRow(lid, id)
++	}
++	liveLID("s16", &waE2E.Message{Conversation: proto.String(keep("zqmk25lidtext", "messages.text (LID migration)", "messages.text", ps, "s16"))})
++	liveLID("s17", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
++		Mimetype:   proto.String("image/jpeg"),
++		Caption:    proto.String(keep("zqmk37lidcaption", "messages.media_caption (LID migration)", "messages.media_caption", ps, "s17")),
++		DirectPath: proto.String("/v/t62.7118-24/" + drop("zqmk35liddp", "messages.direct_path (LID)") + "/y.enc"),
++		MediaKey:   dropBytes("mediakey:s17", "messages.media_key (LID)", mediaKey("s17")),
++		FileSHA256: fileHash("file_sha256", "s17"), FileEncSHA256: fileHash("file_enc_sha256", "s17"), FileLength: proto.Uint64(5678),
++	}})
++	liveLID("s18", &waE2E.Message{PollCreationMessageV3: &waE2E.PollCreationMessage{
++		Name: proto.String(keep("zqmk27lidpollq", "messages.text (LID poll)", "messages.text", ps, "s18")),
++		Options: []*waE2E.PollCreationMessage_Option{
++			{OptionName: proto.String(drop("zqmk28lidpollopt1", "polls.options_json (LID)"))},
++			{OptionName: proto.String(drop("zqmk29lidpollopt2", "polls.options_json (LID)"))},
++		},
++	}})
++	votes["s19"] = []string{"zqmk29lidpollopt2"}
++	voteHash("zqmk29lidpollopt2")
++	a.handleLiveSyncMessage(ctx, SyncOptions{}, livePollVote(lid, lid, next(), "s18", "s19"), &stored, nil, nil)
++	mustRow(lid, "s19")
++	f.lids[lid] = pn
++	if err := a.migrateHistoricalLIDs(ctx); err != nil {
++		t.Fatal(err)
++	}
++	mustRow(pn, "s16")
++	mustRow(pn, "s17")
++	return a, markers
++}
++
++func TestWa2agentSealingNoPlaintext(t *testing.T) {
++	wa2agentSealTestKey(t)
++	storeDir := filepath.Join(t.TempDir(), "store")
++	outDir := t.TempDir()
++	// Capture everything the connector emits: the --events stream plus the
++	// process stdout and stderr, swapped for the duration of the traffic.
++	var eventsOut bytes.Buffer
++	soF, err := os.Create(filepath.Join(outDir, "stdout"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer soF.Close()
++	seF, err := os.Create(filepath.Join(outDir, "stderr"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer seF.Close()
++	origStdout, origStderr := os.Stdout, os.Stderr
++	restore := func() { os.Stdout, os.Stderr = origStdout, origStderr }
++	defer restore()
++	os.Stdout, os.Stderr = soF, seF
++	fmt.Fprintln(os.Stderr, "wa2agent-capture-check")
++	a, markers := wa2agentDriveTraffic(t, storeDir, &eventsOut)
++	closed := false
++	defer func() {
++		if !closed {
++			a.Close()
++		}
++	}()
++	scan := func(snapshot string) map[string][]byte {
++		t.Helper()
++		blobs := wa2agentReadTree(t, storeDir, snapshot)
++		if hits := wa2agentScan(blobs, markers); len(hits) > 0 {
++			t.Fatalf("plaintext in %s:\n%s", snapshot, strings.Join(hits, "\n"))
++		}
++		return blobs
++	}
++	// (a) Database open, data still in the WAL.
++	if st, err := os.Stat(filepath.Join(storeDir, "wacli.db-wal")); err != nil || st.Size() == 0 {
++		t.Fatalf("expected a non-empty WAL before checkpoint: %v", err)
++	}
++	scan("open-wal")
++	// (b) After a TRUNCATE checkpoint from a second connection.
++	cp, err := sql.Open("sqlite3", filepath.Join(storeDir, "wacli.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var busy, logFrames, done int
++	if err := cp.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err != nil || busy != 0 {
++		t.Fatalf("checkpoint busy=%d err=%v", busy, err)
++	}
++	cp.Close()
++	scan("checkpointed")
++	// (c) After close.
++	a.Close()
++	closed = true
++	blobs := scan("closed")
++	if _, ok := blobs["closed/wacli.db"]; !ok {
++		t.Fatal("closed store has no wacli.db")
++	}
++	// Output streams.
++	restore()
++	output := map[string][]byte{"events": eventsOut.Bytes()}
++	for _, name := range []string{"stdout", "stderr"} {
++		b, err := os.ReadFile(filepath.Join(outDir, name))
++		if err != nil {
++			t.Fatal(err)
++		}
++		output[name] = b
++	}
++	if !bytes.Contains(output["stderr"], []byte("wa2agent-capture-check")) {
++		t.Fatal("stderr capture control line missing")
++	}
++	if !bytes.Contains(output["events"], []byte("poll_vote_unknown_poll")) {
++		t.Fatalf("events capture control missing (expected a poll_vote_unknown_poll warning): %q", output["events"])
++	}
++	if hits := wa2agentScan(output, markers); len(hits) > 0 {
++		t.Fatalf("plaintext in connector output:\n%s", strings.Join(hits, "\n"))
++	}
++
++	// Positive control: plant known markers through raw SQL into a copy of the
++	// closed store; the same scanner must report exactly them.
++	copyDir := filepath.Join(t.TempDir(), "control")
++	if err := os.MkdirAll(copyDir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	for name, b := range blobs {
++		dst := filepath.Join(copyDir, filepath.FromSlash(strings.TrimPrefix(name, "closed/")))
++		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(dst, b, 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	controls := []struct{ label, sql string }{
++		{"zqmk04caption", `UPDATE messages SET media_caption = ? WHERE msg_id = 's03'`},
++		{"mediakey:s20", `UPDATE messages SET media_key = ? WHERE msg_id = 's20'`},
++		{"latitude:s10", `UPDATE message_locations SET latitude = ? WHERE msg_id = 's10'`},
++		{"longitude:s10", `UPDATE message_locations SET longitude = ? WHERE msg_id = 's10'`},
++		{"file_sha256:s20", `UPDATE messages SET file_sha256 = ? WHERE msg_id = 's20'`},
++		{"file_enc_sha256:s20", `UPDATE messages SET file_enc_sha256 = ? WHERE msg_id = 's20'`},
++	}
++	byLabel := map[string]wa2agentMarker{}
++	for _, m := range markers {
++		byLabel[m.label] = m
++	}
++	db, err := sql.Open("sqlite3", filepath.Join(copyDir, "wacli.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, q := range controls {
++		m, ok := byLabel[q.label]
++		if !ok {
++			t.Fatalf("control marker %s missing from the manifest", q.label)
++		}
++		var value any = m.label
++		switch {
++		case m.coordinate != nil:
++			value = *m.coordinate
++		case m.pattern != nil:
++			value = m.pattern
++		}
++		res, err := db.Exec(q.sql, value)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if n, err := res.RowsAffected(); err != nil || n != 1 {
++			t.Fatalf("control write changed %d rows (%v): %s", n, err, q.sql)
++		}
++	}
++	if err := db.Close(); err != nil {
++		t.Fatal(err)
++	}
++	hits := wa2agentScan(wa2agentReadTree(t, copyDir, "control"), markers)
++	found := map[string]bool{}
++	for _, h := range hits {
++		found[strings.SplitN(h, " ", 2)[0]] = true
++	}
++	for _, q := range controls {
++		if !found[q.label] {
++			t.Errorf("scanner positive control missed %s", q.label)
++		}
++	}
++	if len(found) != len(controls) {
++		t.Fatalf("scanner positive control found %d markers, want %d:\n%s", len(found), len(controls), strings.Join(hits, "\n"))
++	}
++}
++
++func TestWa2agentSealingFailsClosed(t *testing.T) {
++	cases := []struct {
++		name, key string
++		unset     bool
++	}{
++		{name: "missing", unset: true},
++		{name: "empty"},
++		{name: "not_base64", key: "not a key!"},
++		{name: "short", key: base64.RawURLEncoding.EncodeToString([]byte("sixteen-byte-key"))},
++		{name: "low_order", key: base64.RawURLEncoding.EncodeToString(make([]byte, 32))},
++		{name: "valid_control"}, // positive control: the same writes store with a key
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			valid := tc.name == "valid_control"
++			if valid {
++				wa2agentSealTestKey(t)
++			} else {
++				t.Setenv(wa2agentSealEnv, tc.key)
++				if tc.unset {
++					os.Unsetenv(wa2agentSealEnv)
++				}
++			}
++			a := newTestApp(t)
++			a.wa = newFakeWA()
++			var output bytes.Buffer
++			a.opts.Events = wout.NewEventWriter(&output, true)
++			ctx := context.Background()
++			chat := types.JID{User: "15550004444", Server: types.DefaultUserServer}
++			var stored atomic.Int64
++			a.handleLiveSyncMessage(ctx, SyncOptions{}, wa2agentLive(chat, chat, "fc1", time.Now(),
++				&waE2E.Message{Conversation: proto.String("zqmk90failclosed")}), &stored, nil, nil)
++			loc := wa.ParseLiveMessage(wa2agentLive(chat, chat, "fc2", time.Now(), &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
++				DegreesLatitude: proto.Float64(1), DegreesLongitude: proto.Float64(1), Name: proto.String("zqmk91failclosedloc")}}))
++			storeErr := a.storeParsedMessageForSync(ctx, loc, messageStoreOptions{})
++			directErr := a.db.UpsertMessage(store.UpsertMessageParams{ChatJID: chat.String(), MsgID: "fc3", Timestamp: time.Now(), Text: "zqmk92failcloseddirect"})
++			db := wa2agentSQL(t, a)
++			var rows, locations int
++			if err := db.QueryRow(`SELECT count(*) FROM messages`).Scan(&rows); err != nil {
++				t.Fatal(err)
++			}
++			if err := db.QueryRow(`SELECT count(*) FROM message_locations`).Scan(&locations); err != nil {
++				t.Fatal(err)
++			}
++			if valid {
++				if storeErr != nil || directErr != nil || stored.Load() != 1 || rows != 3 || locations != 1 {
++					t.Fatalf("valid key did not store: stored=%d rows=%d locations=%d errs=%v/%v", stored.Load(), rows, locations, storeErr, directErr)
++				}
++				return
++			}
++			if storeErr == nil || directErr == nil || stored.Load() != 0 || rows != 0 || locations != 0 {
++				t.Fatalf("writer accepted content without a valid key: stored=%d rows=%d locations=%d errs=%v/%v", stored.Load(), rows, locations, storeErr, directErr)
++			}
++			if !bytes.Contains(output.Bytes(), []byte("message_store_failed")) {
++				t.Fatalf("no visible store failure event: %s", &output)
++			}
++			a.Close()
++			markers := []wa2agentMarker{{label: "zqmk90failclosed", field: "messages.text"}, {label: "zqmk91failclosedloc", field: "message_locations.name"}, {label: "zqmk92failcloseddirect", field: "messages.text"}}
++			if hits := wa2agentScan(wa2agentReadTree(t, a.StoreDir(), "failclosed"), markers); len(hits) > 0 {
++				t.Fatalf("plaintext stored without a key:\n%s", strings.Join(hits, "\n"))
++			}
++		})
++	}
++}
++
++func TestWa2agentSealingRoundTrip(t *testing.T) {
++	priv := wa2agentSealTestKey(t)
++	wrong, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a, markers := wa2agentDriveTraffic(t, filepath.Join(t.TempDir(), "store"), io.Discard)
++	defer a.Close()
++	db := wa2agentSQL(t, a)
++
++	// Nothing the patch must drop is stored.
++	for _, q := range []string{
++		`SELECT count(*) FROM polls`,
++		`SELECT count(*) FROM poll_votes`,
++		`SELECT count(*) FROM status_messages`,
++		`SELECT count(*) FROM messages WHERE media_key IS NOT NULL OR COALESCE(direct_path,'') != ''`,
++		`SELECT count(*) FROM messages WHERE file_sha256 IS NOT NULL OR file_enc_sha256 IS NOT NULL`,
++		`SELECT count(*) FROM messages WHERE COALESCE(display_text,'') NOT IN ('', 'This message was deleted', 'This message was deleted for me')`,
++		`SELECT count(*) FROM sqlite_master WHERE name LIKE 'messages_fts%' OR name IN ('messages_ai','messages_ad','messages_au')`,
++	} {
++		var n int
++		if err := db.QueryRow(q).Scan(&n); err != nil {
++			t.Fatalf("%s: %v", q, err)
++		}
++		if n != 0 {
++			t.Fatalf("%s = %d, want 0", q, n)
++		}
++	}
++	var placeholders int
++	if err := db.QueryRow(`SELECT count(*) FROM messages WHERE display_text IN ('This message was deleted', 'This message was deleted for me')`).Scan(&placeholders); err != nil || placeholders == 0 {
++		t.Fatalf("deleted placeholders not kept: n=%d err=%v", placeholders, err)
++	}
++
++	// Every sealed value is TEXT, opens with the key under its own message
++	// ID, and fails with the wrong key or under another message ID.
++	type sealedValue struct{ col, chat, msgID, sealed, plain string }
++	var values []sealedValue
++	for _, src := range []struct{ table, cols string }{
++		{"messages", "text,media_caption,filename,reaction_emoji,buttons"},
++		{"message_locations", "latitude,longitude,name,address"},
++	} {
++		for _, col := range strings.Split(src.cols, ",") {
++			rows, err := db.Query(fmt.Sprintf(`SELECT chat_jid, msg_id, %s, typeof(%s) FROM %s WHERE COALESCE(%s,'') != ''`, col, col, src.table, col))
++			if err != nil {
++				t.Fatal(err)
++			}
++			for rows.Next() {
++				v := sealedValue{col: src.table + "." + col}
++				var typ string
++				if err := rows.Scan(&v.chat, &v.msgID, &v.sealed, &typ); err != nil {
++					t.Fatal(err)
++				}
++				if typ != "text" {
++					t.Fatalf("%s %s stored as %s, want text", v.col, v.msgID, typ)
++				}
++				values = append(values, v)
++			}
++			if err := rows.Close(); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	if len(values) < 20 {
++		t.Fatalf("only %d sealed values found", len(values))
++	}
++	for i := range values {
++		v := &values[i]
++		plain, err := wa2agentOpen(priv, v.msgID, v.sealed)
++		if err != nil {
++			t.Fatalf("%s %s does not open: %v", v.col, v.msgID, err)
++		}
++		v.plain = plain
++		if _, err := wa2agentOpen(wrong, v.msgID, v.sealed); err == nil {
++			t.Fatalf("%s %s opened with the wrong key", v.col, v.msgID)
++		}
++		other := values[(i+1)%len(values)].msgID
++		if other == v.msgID {
++			other = v.msgID + "-moved"
++		}
++		if _, err := wa2agentOpen(priv, other, v.sealed); err == nil {
++			t.Fatalf("%s %s opened under message ID %s", v.col, v.msgID, other)
++		}
++	}
++	for _, m := range markers {
++		if m.pattern != nil {
++			continue
++		}
++		var at []string
++		for _, v := range values {
++			if strings.Contains(v.plain, m.label) {
++				at = append(at, v.col+"@"+v.chat+"/"+v.msgID)
++			}
++		}
++		switch {
++		case m.dropped && len(at) > 0:
++			t.Errorf("%s (%s) must not be stored, found sealed at %v", m.label, m.field, at)
++		case m.keptCol != "":
++			ok := false
++			for _, v := range values {
++				if v.col == m.keptCol && v.chat == m.chat && v.msgID == m.msgID {
++					if m.exact != "" {
++						ok = v.plain == m.exact
++					} else {
++						ok = strings.Contains(v.plain, m.label)
++					}
++				}
++			}
++			if !ok {
++				t.Errorf("%s (%s) not recovered from %s at %s/%s; found at %v", m.label, m.field, m.keptCol, m.chat, m.msgID, at)
++			}
++		}
++	}
++}
+diff --git a/internal/store/db.go b/internal/store/db.go
+index 25ff9be6..313ff3d3 100644
+--- a/internal/store/db.go
++++ b/internal/store/db.go
+@@ -125,6 +125,10 @@ func (d *DB) init() error {
+ 		return err
+ 	}
+ 
++	if err := dropMessagesFTS(d); err != nil {
++		return err
++	}
++
+ 	if err := d.cleanupChanges(); err != nil {
+ 		return err
+ 	}
+diff --git a/internal/store/edit_history.go b/internal/store/edit_history.go
+index 20679513..6ed9964d 100644
+--- a/internal/store/edit_history.go
++++ b/internal/store/edit_history.go
+@@ -20,20 +20,7 @@ func migrateEditHistory(d *DB) error {
+  id INTEGER PRIMARY KEY AUTOINCREMENT,chat_jid TEXT NOT NULL,msg_id TEXT NOT NULL,
+  version_at INTEGER NOT NULL,replaced_at INTEGER NOT NULL,text TEXT NOT NULL,media_caption TEXT NOT NULL,truncated INTEGER NOT NULL);
+  CREATE INDEX IF NOT EXISTS message_edit_history_key ON message_edit_history(chat_jid,msg_id,id);
+- CREATE TRIGGER IF NOT EXISTS message_edit_history_capture AFTER UPDATE ON messages
+- WHEN new.edited!=0 AND old.deleted_at IS NULL AND new.deleted_at IS NULL
+- AND old.payload_purged_at IS NULL AND new.payload_purged_at IS NULL
+- AND old.revoked=0 AND new.revoked=0 AND old.deleted_for_me=0 AND new.deleted_for_me=0
+- AND (old.text IS NOT new.text OR old.media_caption IS NOT new.media_caption)
+- AND (SELECT suppress FROM change_state WHERE id=1)=0
+- BEGIN
+- INSERT INTO message_edit_history(chat_jid,msg_id,version_at,replaced_at,text,media_caption,truncated)
+- VALUES(old.chat_jid,old.msg_id,max(old.ts,old.content_ts,old.edited_ts),new.edited_ts,
+- substr(COALESCE(old.text,''),1,16384),substr(COALESCE(old.media_caption,''),1,16384),
+- length(COALESCE(old.text,''))>16384 OR length(COALESCE(old.media_caption,''))>16384);
+- DELETE FROM message_edit_history WHERE chat_jid=old.chat_jid AND msg_id=old.msg_id AND id NOT IN
+- (SELECT id FROM message_edit_history WHERE chat_jid=old.chat_jid AND msg_id=old.msg_id ORDER BY id DESC LIMIT 20);
+- END;
++ DROP TRIGGER IF EXISTS message_edit_history_capture;
+  CREATE TRIGGER IF NOT EXISTS message_edit_history_delete AFTER DELETE ON messages BEGIN
+  DELETE FROM message_edit_history WHERE chat_jid=old.chat_jid AND msg_id=old.msg_id; END;
+  CREATE TRIGGER IF NOT EXISTS message_edit_history_purge AFTER UPDATE ON messages
+diff --git a/internal/store/labels.go b/internal/store/labels.go
+index 28a1899d..9f2c1900 100644
+--- a/internal/store/labels.go
++++ b/internal/store/labels.go
+@@ -35,24 +35,16 @@ func migrateLabels(d *DB) error {
+ }
+ 
+ func (d *DB) UpsertLabel(l Label) error {
+-	if l.ID == "" {
+-		return fmt.Errorf("label ID is required")
+-	}
+-	_, err := d.sql.Exec(`INSERT INTO labels VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+- name=excluded.name,color=excluded.color,type=excluded.type,order_index=excluded.order_index,
+- active=excluded.active,deleted=excluded.deleted,updated_at=excluded.updated_at WHERE excluded.updated_at>=labels.updated_at`,
+-		l.ID, l.Name, l.Color, l.Type, l.OrderIndex, l.Active, l.Deleted, l.UpdatedAt)
+-	return err
++	// wa2agent does not expose labels, and names are user-authored content.
++	// Keep the schema for upstream compatibility, but never persist the cache.
++	_ = l
++	return nil
+ }
+ 
+ func (d *DB) SetLabelAssociation(id, chat, msg string, labeled bool, timestamp int64) error {
+-	if id == "" || chat == "" {
+-		return fmt.Errorf("label ID and chat JID are required")
+-	}
+-	_, err := d.sql.Exec(`INSERT INTO label_associations VALUES(?,?,?,?,?) ON CONFLICT(label_id,chat_jid,msg_id)
+- DO UPDATE SET labeled=excluded.labeled,updated_at=excluded.updated_at
+- WHERE excluded.updated_at>=label_associations.updated_at`, id, chat, msg, labeled, timestamp)
+-	return err
++	// Associations are unused without the deliberately omitted label cache.
++	_, _, _, _, _ = id, chat, msg, labeled, timestamp
++	return nil
+ }
+ 
+ func (d *DB) ListLabels() ([]Label, error) {
+diff --git a/internal/store/lid_migration.go b/internal/store/lid_migration.go
+index b79c824..7ff8e05 100644
+--- a/internal/store/lid_migration.go
++++ b/internal/store/lid_migration.go
+@@ -379,8 +379,8 @@ func migrateLIDMessagesToPN(tx *sql.Tx, lidJID, pnJID string) error {
+ 			mime_type,
+ 			direct_path,
+ 			media_key,
+-			file_sha256,
+-			file_enc_sha256,
++			NULL,
++			NULL,
+ 			file_length,
+ 			local_path,
+ 			downloaded_at,
+@@ -418,8 +418,8 @@ func migrateLIDMessagesToPN(tx *sql.Tx, lidJID, pnJID string) error {
+ 			mime_type = COALESCE(NULLIF(messages.mime_type, ''), excluded.mime_type),
+ 			direct_path = COALESCE(NULLIF(messages.direct_path, ''), excluded.direct_path),
+ 			media_key = CASE WHEN messages.media_key IS NOT NULL AND length(messages.media_key) > 0 THEN messages.media_key ELSE excluded.media_key END,
+-			file_sha256 = CASE WHEN messages.file_sha256 IS NOT NULL AND length(messages.file_sha256) > 0 THEN messages.file_sha256 ELSE excluded.file_sha256 END,
+-			file_enc_sha256 = CASE WHEN messages.file_enc_sha256 IS NOT NULL AND length(messages.file_enc_sha256) > 0 THEN messages.file_enc_sha256 ELSE excluded.file_enc_sha256 END,
++			file_sha256 = NULL,
++			file_enc_sha256 = NULL,
+ 			file_length = CASE WHEN messages.file_length IS NOT NULL AND messages.file_length > 0 THEN messages.file_length ELSE excluded.file_length END,
+ 			local_path = COALESCE(NULLIF(messages.local_path, ''), excluded.local_path),
+ 			downloaded_at = CASE WHEN messages.downloaded_at IS NOT NULL AND messages.downloaded_at > 0 THEN messages.downloaded_at ELSE excluded.downloaded_at END,
+diff --git a/internal/store/lid_migration_test.go b/internal/store/lid_migration_test.go
+--- a/internal/store/lid_migration_test.go
++++ b/internal/store/lid_migration_test.go
+@@ -805,7 +805,8 @@
+ 	}
+ }
+ 
+-func TestMigrateLIDToPNMovesMessageLocations(t *testing.T) {
++func TestWa2agentMigrateLIDToPNMovesMessageLocations(t *testing.T) {
++	setLocationSealKey(t)
+ 	db := openTestDB(t)
+ 	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+ 
+@@ -826,6 +827,14 @@
+ 		t.Fatalf("UpsertMessageLocation: %v", err)
+ 	}
+ 
++	before, err := db.GetMessageLocation(lid, "LOC-1")
++	if err != nil {
++		t.Fatalf("GetMessageLocation lid: %v", err)
++	}
++	latitude := requireSealedLocationField(t, "latitude", before.Latitude, "51.4779")
++	longitude := requireSealedLocationField(t, "longitude", before.Longitude, "-0.0015")
++	name := requireSealedLocationField(t, "name", before.Name, "Head office")
++
+ 	if err := db.MigrateLIDToPN(lid, pn); err != nil {
+ 		t.Fatalf("MigrateLIDToPN: %v", err)
+ 	}
+@@ -834,18 +843,17 @@
+ 	if err != nil {
+ 		t.Fatalf("GetMessageLocation pn: %v", err)
+ 	}
+-	if moved.Latitude != 51.4779 || moved.Longitude != -0.0015 {
+-		t.Fatalf("coordinates = %v,%v", moved.Latitude, moved.Longitude)
+-	}
+-	if moved.Name != "Head office" {
+-		t.Fatalf("name = %q", moved.Name)
++	if moved.ChatJID != pn || moved.MsgID != before.MsgID ||
++		moved.Latitude != latitude || moved.Longitude != longitude || moved.Name != name {
++		t.Fatal("migration did not preserve the sealed location under the phone identity")
+ 	}
+ 	if _, err := db.GetMessageLocation(lid, "LOC-1"); !errors.Is(err, sql.ErrNoRows) {
+ 		t.Fatalf("lid location retained: err = %v", err)
+ 	}
+ }
+ 
+-func TestMigrateLIDToPNDropsPurgedMessageLocations(t *testing.T) {
++func TestWa2agentMigrateLIDToPNDropsPurgedMessageLocations(t *testing.T) {
++	setLocationSealKey(t)
+ 	db := openTestDB(t)
+ 	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+ 
+diff --git a/internal/store/locations.go b/internal/store/locations.go
+index 6d6abc3..a3eeffa 100644
+--- a/internal/store/locations.go
++++ b/internal/store/locations.go
+@@ -3,6 +3,7 @@ package store
+ import (
+ 	"fmt"
+ 	"math"
++	"strconv"
+ 	"strings"
+ 
+ 	"github.com/openclaw/wacli/internal/store/storedb"
+@@ -18,6 +19,18 @@ type MessageLocation struct {
+ 	IsLive    bool
+ }
+ 
++// StoredMessageLocation carries sealed coordinates as strings. Older rows may
++// still have numeric values, since SQLite accepts text in the existing columns.
++type StoredMessageLocation struct {
++	ChatJID   string
++	MsgID     string
++	Latitude  any
++	Longitude any
++	Name      string
++	Address   string
++	IsLive    bool
++}
++
+ func (d *DB) UpsertMessageLocation(loc MessageLocation) error {
+ 	if d == nil {
+ 		return fmt.Errorf("nil db")
+@@ -28,11 +41,16 @@ func (d *DB) UpsertMessageLocation(loc MessageLocation) error {
+ 	if err := validateCoordinates(loc.Latitude, loc.Longitude); err != nil {
+ 		return err
+ 	}
++	latitude := strconv.FormatFloat(loc.Latitude, 'g', -1, 64)
++	longitude := strconv.FormatFloat(loc.Longitude, 'g', -1, 64)
++	if err := sealFields(loc.MsgID, &latitude, &longitude, &loc.Name, &loc.Address); err != nil {
++		return err
++	}
+ 	if err := d.q.UpsertMessageLocation(storeCtx(), storedb.UpsertMessageLocationParams{
+ 		ChatJid:   loc.ChatJID,
+ 		MsgID:     loc.MsgID,
+-		Latitude:  loc.Latitude,
+-		Longitude: loc.Longitude,
++		Latitude:  latitude,
++		Longitude: longitude,
+ 		Name:      nullString(loc.Name),
+ 		Address:   nullString(loc.Address),
+ 		IsLive:    int64(boolToInt(loc.IsLive)),
+@@ -44,18 +62,18 @@ func (d *DB) UpsertMessageLocation(loc MessageLocation) error {
+ 	return nil
+ }
+ 
+-func (d *DB) GetMessageLocation(chatJID, msgID string) (MessageLocation, error) {
++func (d *DB) GetMessageLocation(chatJID, msgID string) (StoredMessageLocation, error) {
+ 	if d == nil {
+-		return MessageLocation{}, fmt.Errorf("nil db")
++		return StoredMessageLocation{}, fmt.Errorf("nil db")
+ 	}
+ 	row, err := d.q.GetMessageLocation(storeCtx(), storedb.GetMessageLocationParams{
+ 		ChatJid: chatJID,
+ 		MsgID:   msgID,
+ 	})
+ 	if err != nil {
+-		return MessageLocation{}, err
++		return StoredMessageLocation{}, err
+ 	}
+-	return MessageLocation{
++	return StoredMessageLocation{
+ 		ChatJID:   row.ChatJid,
+ 		MsgID:     row.MsgID,
+ 		Latitude:  row.Latitude,
+diff --git a/internal/store/locations_test.go b/internal/store/locations_test.go
+--- a/internal/store/locations_test.go
++++ b/internal/store/locations_test.go
+@@ -1,13 +1,41 @@
+ package store
+ 
+ import (
++	"crypto/ecdh"
++	"crypto/rand"
+ 	"database/sql"
++	"encoding/base64"
+ 	"errors"
+ 	"testing"
+ 	"time"
+ )
+ 
+-func TestUpsertAndGetMessageLocation(t *testing.T) {
++func setLocationSealKey(t *testing.T) {
++	t.Helper()
++	key, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(sealKeyEnv, base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()))
++}
++
++func requireSealedLocationField(t *testing.T, field string, value any, plain string) string {
++	t.Helper()
++	sealed, ok := value.(string)
++	if !ok {
++		t.Fatalf("%s is %T, want sealed text", field, value)
++	}
++	raw, err := base64.RawURLEncoding.DecodeString(sealed)
++	// The envelope holds an ephemeral key, nonce, authentication tag and
++	// ciphertext with the same byte length as the input.
++	if err != nil || len(raw) != 32+12+16+len(plain) {
++		t.Fatalf("%s does not contain a sealed value of the expected length", field)
++	}
++	return sealed
++}
++
++func TestWa2agentUpsertAndGetMessageLocation(t *testing.T) {
++	setLocationSealKey(t)
+ 	db := openTestDB(t)
+ 	chat := "15551112222@s.whatsapp.net"
+ 
+@@ -26,38 +54,47 @@
+ 	if err != nil {
+ 		t.Fatalf("get: %v", err)
+ 	}
+-	if got.Latitude != 51.4779 || got.Longitude != -0.0015 {
+-		t.Fatalf("coordinates = %v,%v", got.Latitude, got.Longitude)
+-	}
+-	if got.Name != "Head office" || got.Address != "1 Market Street" {
+-		t.Fatalf("name = %q address = %q", got.Name, got.Address)
+-	}
++	requireSealedLocationField(t, "latitude", got.Latitude, "51.4779")
++	requireSealedLocationField(t, "longitude", got.Longitude, "-0.0015")
++	requireSealedLocationField(t, "name", got.Name, "Head office")
++	requireSealedLocationField(t, "address", got.Address, "1 Market Street")
+ 	if got.IsLive {
+ 		t.Fatal("expected a static pin")
+ 	}
+ }
+ 
+-func TestUpsertMessageLocationReplacesLiveUpdates(t *testing.T) {
++func TestWa2agentUpsertMessageLocationReplacesLiveUpdates(t *testing.T) {
++	setLocationSealKey(t)
+ 	db := openTestDB(t)
+ 	chat := "15551112222@s.whatsapp.net"
+ 
+-	for _, lat := range []float64{10, 11, 12} {
++	var previousLat, previousLng string
++	for _, update := range []struct {
++		lat, lng            float64
++		latitude, longitude string
++	}{
++		{10, 5, "10", "5"},
++		{11.2, 5.5, "11.2", "5.5"},
++		{12.25, 5.125, "12.25", "5.125"},
++	} {
+ 		if err := db.UpsertMessageLocation(MessageLocation{
+-			ChatJID: chat, MsgID: "LIVE-1", Latitude: lat, Longitude: 5, IsLive: true,
++			ChatJID: chat, MsgID: "LIVE-1", Latitude: update.lat, Longitude: update.lng, IsLive: true,
+ 		}); err != nil {
+-			t.Fatalf("upsert %v: %v", lat, err)
++			t.Fatalf("upsert %v: %v", update, err)
+ 		}
+-	}
+-
+-	got, err := db.GetMessageLocation(chat, "LIVE-1")
+-	if err != nil {
+-		t.Fatalf("get: %v", err)
+-	}
+-	if got.Latitude != 12 {
+-		t.Fatalf("latitude = %v want 12", got.Latitude)
+-	}
+-	if !got.IsLive {
+-		t.Fatal("live flag lost on update")
++		got, err := db.GetMessageLocation(chat, "LIVE-1")
++		if err != nil {
++			t.Fatalf("get: %v", err)
++		}
++		lat := requireSealedLocationField(t, "latitude", got.Latitude, update.latitude)
++		lng := requireSealedLocationField(t, "longitude", got.Longitude, update.longitude)
++		if lat == previousLat || lng == previousLng {
++			t.Fatal("live update retained the previous sealed coordinates")
++		}
++		if !got.IsLive {
++			t.Fatal("live flag lost on update")
++		}
++		previousLat, previousLng = lat, lng
+ 	}
+ }
+ 
+@@ -68,7 +105,8 @@
+ 	}
+ }
+ 
+-func TestUpsertMessageLocationRejectsUnusableCoordinates(t *testing.T) {
++func TestWa2agentUpsertMessageLocationRejectsUnusableCoordinates(t *testing.T) {
++	setLocationSealKey(t)
+ 	db := openTestDB(t)
+ 	tests := []struct {
+ 		name     string
+@@ -88,7 +126,8 @@
+ 	}
+ }
+ 
+-func TestDeleteMessageLocation(t *testing.T) {
++func TestWa2agentDeleteMessageLocation(t *testing.T) {
++	setLocationSealKey(t)
+ 	db := openTestDB(t)
+ 	chat := "15551112222@s.whatsapp.net"
+ 	if err := db.UpsertMessageLocation(MessageLocation{
+@@ -104,7 +143,8 @@
+ 	}
+ }
+ 
+-func TestDeleteChatRemovesItsLocations(t *testing.T) {
++func TestWa2agentDeleteChatRemovesItsLocations(t *testing.T) {
++	setLocationSealKey(t)
+ 	db := openTestDB(t)
+ 	chat := "15551112222@s.whatsapp.net"
+ 	other := "15553334444@s.whatsapp.net"
+diff --git a/internal/store/member_labels.go b/internal/store/member_labels.go
+index 04ea6348..46740a97 100644
+--- a/internal/store/member_labels.go
++++ b/internal/store/member_labels.go
+@@ -3,7 +3,6 @@ package store
+ import (
+ 	"database/sql"
+ 	"fmt"
+-	"strings"
+ )
+ 
+ func migrateMemberLabels(d *DB) error {
+@@ -29,13 +28,9 @@ func migrateMemberLabels(d *DB) error {
+ }
+ 
+ func (d *DB) UpsertMemberLabel(group, user, label string, timestamp int64) error {
+-	if !strings.HasSuffix(group, "@g.us") || user == "" || timestamp <= 0 {
+-		return fmt.Errorf("group, participant and positive label timestamp are required")
+-	}
+-	_, err := d.sql.Exec(`INSERT INTO group_member_labels VALUES(?,?,?,?) ON CONFLICT(group_jid,user_jid)
+- DO UPDATE SET label=excluded.label,label_timestamp=excluded.label_timestamp
+- WHERE excluded.label_timestamp>group_member_labels.label_timestamp`, group, user, label, timestamp)
+-	return err
++	// wa2agent does not expose member labels, which are user-authored content.
++	_, _, _, _ = group, user, label, timestamp
++	return nil
+ }
+ 
+ func (d *DB) attachMemberLabels(group string, participants []GroupParticipant) error {
+diff --git a/internal/store/mentions.go b/internal/store/mentions.go
+index 5f3354f8..08ca132a 100644
+--- a/internal/store/mentions.go
++++ b/internal/store/mentions.go
+@@ -4,7 +4,6 @@ import (
+ 	"database/sql"
+ 	"encoding/json"
+ 	"fmt"
+-	"strings"
+ )
+ 
+ func migrateMentions(d *DB) error {
+@@ -32,25 +31,10 @@ func migrateMentions(d *DB) error {
+ }
+ 
+ func storeMessageMentions(tx *sql.Tx, p UpsertMessageParams) error {
+-	if p.MentionedJIDs == nil {
+-		if !p.Edited {
+-			return nil
+-		}
+-		_, err := tx.Exec(`DELETE FROM message_mentions WHERE chat_jid=? AND msg_id=? AND EXISTS
+-  (SELECT 1 FROM messages WHERE chat_jid=? AND msg_id=? AND max(ts,content_ts,edited_ts)<=? AND edited!=0 AND COALESCE(text,'')=? AND COALESCE(media_caption,'')=? AND COALESCE(display_text,'')=?)`, p.ChatJID, p.MsgID, p.ChatJID, p.MsgID, p.Timestamp.Unix(), p.Text, p.MediaCaption, strings.TrimSpace(p.DisplayText))
+-		return err
+-	}
+-	data, err := json.Marshal(p.MentionedJIDs)
+-	if err != nil {
+-		return err
+-	}
+-	// Only the content version accepted by the message upsert can carry metadata.
+-	_, err = tx.Exec(`INSERT INTO message_mentions SELECT chat_jid,msg_id,? FROM messages
+- WHERE chat_jid=? AND msg_id=? AND deleted_at IS NULL AND payload_purged_at IS NULL AND revoked=0 AND deleted_for_me=0
+- AND max(ts,content_ts,edited_ts)<=? AND (edited=0 OR ?=1)
+- AND COALESCE(text,'')=? AND COALESCE(media_caption,'')=? AND COALESCE(display_text,'')=?
+- ON CONFLICT(chat_jid,msg_id) DO UPDATE SET jids=excluded.jids`, string(data), p.ChatJID, p.MsgID, p.Timestamp.Unix(), boolToInt(p.Edited), p.Text, p.MediaCaption, strings.TrimSpace(p.DisplayText))
+-	return err
++	// Upstream accepts arbitrary strings here, not only validated JIDs.
++	// wa2agent does not expose mentions, so retain no separate content cache.
++	_, _ = tx, p
++	return nil
+ }
+ 
+ func attachMessageMentions(db queryRows, messages []Message) error {
+diff --git a/internal/store/message_diagnostics.go b/internal/store/message_diagnostics.go
+index e1e12d9f..b99872ec 100644
+--- a/internal/store/message_diagnostics.go
++++ b/internal/store/message_diagnostics.go
+@@ -48,34 +48,10 @@ func migrateMessageDiagnostics(d *DB) error {
+ 
+ // One content-free classification per identity; retention is seven days and 1000 entries.
+ func (d *DB) RecordMessageDiagnostic(chat, id, kind, detail string) error {
+-	if chat == "" || id == "" {
+-		return nil
+-	}
+-	switch kind {
+-	case "unavailable", "undecryptable", "protocol", "unhandled_payload":
+-	default:
+-		return fmt.Errorf("invalid diagnostic kind")
+-	}
+-	detail = string([]rune(detail)[:min(len([]rune(detail)), 160)])
+-	tx, err := d.sql.Begin()
+-	if err != nil {
+-		return err
+-	}
+-	defer tx.Rollback()
+-	_, err = tx.Exec(`INSERT INTO message_diagnostics SELECT ?,?,?,?,?
+- WHERE NOT EXISTS(SELECT 1 FROM message_payload_purges WHERE chat_jid=? AND msg_id=?)
+- AND NOT EXISTS(SELECT 1 FROM messages WHERE chat_jid=? AND msg_id=? AND
+- (deleted_at IS NOT NULL OR payload_purged_at IS NOT NULL OR revoked!=0 OR deleted_for_me!=0 OR COALESCE(text,'')!='' OR COALESCE(media_type,'')!='' OR COALESCE(display_text,'') NOT IN ('','(message)')))
+- ON CONFLICT(chat_jid,msg_id) DO UPDATE SET kind=excluded.kind,detail=excluded.detail,observed_at=excluded.observed_at`, chat, id, kind, detail, nowUTC().Unix(), chat, id, chat, id)
+-	if err != nil {
+-		return err
+-	}
+-	_, err = tx.Exec(`DELETE FROM message_diagnostics WHERE observed_at<? OR rowid NOT IN
+- (SELECT rowid FROM message_diagnostics ORDER BY observed_at DESC,rowid DESC LIMIT 1000)`, nowUTC().AddDate(0, 0, -7).Unix())
+-	if err != nil {
+-		return err
+-	}
+-	return tx.Commit()
++	// detail is a free-form upstream string. The vault does not expose these
++	// diagnostics, so keep the compatibility schema empty.
++	_, _, _, _ = chat, id, kind, detail
++	return nil
+ }
+ 
+ func attachMessageDiagnostics(db queryRows, messages []Message) error {
+diff --git a/internal/store/message_receipts.go b/internal/store/message_receipts.go
+index 876952a7..6a25c26f 100644
+--- a/internal/store/message_receipts.go
++++ b/internal/store/message_receipts.go
+@@ -12,6 +12,7 @@ var receiptRank = map[string]int{"delivered": 1, "read": 2, "played": 3}
+ 
+ // UpsertMessageReceipt records what one recipient reported about one message.
+ func (d *DB) UpsertMessageReceipt(chatJID, msgID, recipientJID, status string, ts time.Time) error {
++	return nil // wa2agent: receipt records are outside the vault retention paths
+ 	chatJID = strings.TrimSpace(chatJID)
+ 	msgID = strings.TrimSpace(msgID)
+ 	recipientJID = strings.TrimSpace(recipientJID)
+diff --git a/internal/store/messages.go b/internal/store/messages.go
+index 214674e..568175a 100644
+--- a/internal/store/messages.go
++++ b/internal/store/messages.go
+@@ -102,6 +102,15 @@ func (d *DB) UpsertMessage(p UpsertMessageParams) error {
+ 			buttonsJSON = sql.NullString{String: string(b), Valid: true}
+ 		}
+ 	}
++	p.FileSHA256 = nil
++	p.FileEncSHA256 = nil
++	if p.DisplayText != DeletedMessageDisplayText && p.DisplayText != DeletedForMeMessageDisplayText {
++		p.DisplayText = "" // wa2agent: display_text embeds quoted/reacted-to content
++	}
++	if err := sealFields(p.MsgID, &p.Text, &p.MediaCaption, &p.Filename, &p.ReactionEmoji, &buttonsJSON.String); err != nil {
++		return err
++	}
++	p.DirectPath, p.MediaKey = "", nil // wa2agent: never store media download keys
+ 	editedTS := int64(0)
+ 	if p.Edited {
+ 		editedTS = unix(p.Timestamp)
+@@ -337,6 +346,9 @@ func (d *DB) MessageLocalMediaPaths(chatJID, msgID string) ([]string, error) {
+ }
+ 
+ func (d *DB) UpdateMessageText(chatJID, msgID, text string) error {
++	if err := sealFields(strings.TrimSpace(msgID), &text); err != nil {
++		return err
++	}
+ 	tx, err := d.sql.Begin()
+ 	if err != nil {
+ 		return err
+@@ -345,7 +357,7 @@ func (d *DB) UpdateMessageText(chatJID, msgID, text string) error {
+ 	n, err := d.q.WithTx(tx).UpdateMessageText(storeCtx(), storedb.UpdateMessageTextParams{
+ 		// Explicit edits need the same raw-content preservation as sync upserts.
+ 		Text:        nullStringIfEmpty(text),
+-		DisplayText: nullString(text),
++		DisplayText: nullString(""),
+ 		ChatJid:     strings.TrimSpace(chatJID),
+ 		MsgID:       strings.TrimSpace(msgID),
+ 	})
+diff --git a/internal/store/migrations.go b/internal/store/migrations.go
+index 7776a2c2..662b107b 100644
+--- a/internal/store/migrations.go
++++ b/internal/store/migrations.go
+@@ -923,6 +923,16 @@ func migrateContactsSystemNameColumn(d *DB) error {
+ }
+ 
+ func migrateMessagesFTS(d *DB) error {
++	return dropMessagesFTS(d) // wa2agent: no plaintext search index
++}
++
++func dropMessagesFTS(d *DB) error {
++	d.ftsEnabled = false
++	_, err := d.sql.Exec(`DROP TRIGGER IF EXISTS messages_ai; DROP TRIGGER IF EXISTS messages_ad; DROP TRIGGER IF EXISTS messages_au; DROP TABLE IF EXISTS messages_fts;`)
++	return err
++}
++
++func upstreamMigrateMessagesFTS(d *DB) error {
+ 	// Rebuilding/changing the index invalidates any outstanding ranked cursor.
+ 	if exists, err := d.tableExists("retrieval_state"); err != nil {
+ 		return err
+diff --git a/internal/store/polls.go b/internal/store/polls.go
+index 08dc45b8..59b58409 100644
+--- a/internal/store/polls.go
++++ b/internal/store/polls.go
+@@ -43,6 +43,7 @@ type PollListFilter struct {
+ 
+ // UpsertPoll inserts or replaces a poll row keyed on (chat_jid, msg_id).
+ func (d *DB) UpsertPoll(p Poll) error {
++	return nil // wa2agent: poll options and votes are not stored
+ 	if d == nil {
+ 		return fmt.Errorf("nil db")
+ 	}
+@@ -217,6 +218,7 @@ func cleanPollFilterChatJIDs(filter PollListFilter) []string {
+ 
+ // UpsertPollVote replaces the vote row for (chat, poll, voter).
+ func (d *DB) UpsertPollVote(v PollVote) error {
++	return nil // wa2agent: poll options and votes are not stored
+ 	if d == nil {
+ 		return fmt.Errorf("nil db")
+ 	}
+diff --git a/internal/store/sqlc/queries.sql b/internal/store/sqlc/queries.sql
+index f432f30..b78fc97 100644
+--- a/internal/store/sqlc/queries.sql
++++ b/internal/store/sqlc/queries.sql
+@@ -221,7 +221,7 @@ ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+     sender_jid=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.sender_jid,''), excluded.sender_jid) WHEN (((messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts))) AND messages.revoked = 0 AND messages.deleted_for_me = 0 AND excluded.revoked = 0 AND excluded.deleted_for_me = 0) THEN messages.sender_jid ELSE excluded.sender_jid END,
+     sender_name=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.sender_name,''), excluded.sender_name) WHEN (((messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts))) AND messages.revoked = 0 AND messages.deleted_for_me = 0 AND excluded.revoked = 0 AND excluded.deleted_for_me = 0) THEN messages.sender_name ELSE COALESCE(NULLIF(excluded.sender_name,''), messages.sender_name) END,
+     content_ts=CASE WHEN messages.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL AND COALESCE(messages.text,'') = '' AND COALESCE(NULLIF(NULLIF(messages.display_text, 'This message was deleted'), 'This message was deleted for me'),'') = '' AND COALESCE(messages.media_type,'') = '' AND COALESCE(messages.quoted_msg_id,'') = '' AND messages.buttons IS NULL THEN excluded.ts WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN max(messages.ts, messages.content_ts) WHEN excluded.edited != 0 THEN max(messages.ts, messages.content_ts) WHEN messages.edited != 0 AND excluded.edited = 0 THEN excluded.ts WHEN excluded.ts < max(messages.ts, messages.content_ts) AND excluded.revoked = 0 AND excluded.deleted_for_me = 0 THEN max(messages.ts, messages.content_ts) ELSE excluded.ts END,
+-    ts=CASE WHEN messages.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL AND COALESCE(messages.text,'') = '' AND COALESCE(NULLIF(NULLIF(messages.display_text, 'This message was deleted'), 'This message was deleted for me'),'') = '' AND COALESCE(messages.media_type,'') = '' AND COALESCE(messages.quoted_msg_id,'') = '' AND messages.buttons IS NULL THEN excluded.ts WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN messages.ts WHEN excluded.edited != 0 THEN messages.ts WHEN messages.edited != 0 AND excluded.edited = 0 THEN excluded.ts WHEN excluded.ts < max(messages.ts, messages.content_ts) AND excluded.revoked = 0 AND excluded.deleted_for_me = 0 THEN messages.ts WHEN messages.from_me = 0 AND excluded.from_me = 0 AND messages.ts > 0 AND messages.edited = 0 AND excluded.edited = 0 AND messages.revoked = 0 AND excluded.revoked = 0 AND messages.deleted_for_me = 0 AND excluded.deleted_for_me = 0 AND excluded.text IS messages.text AND excluded.display_text IS messages.display_text AND excluded.quoted_msg_id IS messages.quoted_msg_id AND excluded.quoted_sender_jid IS messages.quoted_sender_jid AND excluded.reaction_to_id IS messages.reaction_to_id AND excluded.reaction_emoji IS messages.reaction_emoji AND excluded.media_type IS messages.media_type AND excluded.media_caption IS messages.media_caption AND excluded.filename IS messages.filename AND excluded.mime_type IS messages.mime_type AND excluded.direct_path IS messages.direct_path AND excluded.media_key IS messages.media_key AND excluded.file_sha256 IS messages.file_sha256 AND excluded.file_enc_sha256 IS messages.file_enc_sha256 AND excluded.file_length IS messages.file_length AND excluded.buttons IS messages.buttons THEN messages.ts ELSE excluded.ts END,
++    ts=CASE WHEN messages.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL AND COALESCE(messages.text,'') = '' AND COALESCE(NULLIF(NULLIF(messages.display_text, 'This message was deleted'), 'This message was deleted for me'),'') = '' AND COALESCE(messages.media_type,'') = '' AND COALESCE(messages.quoted_msg_id,'') = '' AND messages.buttons IS NULL THEN excluded.ts WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN messages.ts WHEN excluded.edited != 0 THEN messages.ts WHEN messages.edited != 0 AND excluded.edited = 0 THEN excluded.ts WHEN excluded.ts < max(messages.ts, messages.content_ts) AND excluded.revoked = 0 AND excluded.deleted_for_me = 0 THEN messages.ts WHEN messages.from_me = 0 AND excluded.from_me = 0 AND messages.ts > 0 AND messages.edited = 0 AND excluded.edited = 0 AND messages.revoked = 0 AND excluded.revoked = 0 AND messages.deleted_for_me = 0 AND excluded.deleted_for_me = 0 AND (COALESCE(messages.text,'') != '' OR COALESCE(messages.media_caption,'') != '' OR COALESCE(messages.filename,'') != '' OR COALESCE(messages.reaction_to_id,'') != '' OR COALESCE(messages.reaction_emoji,'') != '' OR COALESCE(messages.media_type,'') != '' OR COALESCE(messages.quoted_msg_id,'') != '' OR messages.buttons IS NOT NULL) THEN messages.ts ELSE excluded.ts END,
+     from_me=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.from_me != 0 OR excluded.from_me != 0 THEN 1 ELSE 0 END WHEN (((messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts))) AND excluded.revoked = 0 AND excluded.deleted_for_me = 0) THEN messages.from_me ELSE excluded.from_me END,
+     text=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.text,''), excluded.text) WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.text ELSE excluded.text END,
+     display_text=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(NULLIF(NULLIF(messages.display_text,''), 'This message was deleted'), 'This message was deleted for me'), excluded.display_text) WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.display_text WHEN excluded.display_text IS NOT NULL AND excluded.display_text != '' THEN excluded.display_text ELSE messages.display_text END,
+@@ -237,8 +237,8 @@ ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+     mime_type=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.mime_type,''), excluded.mime_type) WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.mime_type ELSE COALESCE(NULLIF(excluded.mime_type,''), messages.mime_type) END,
+     direct_path=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.direct_path,''), excluded.direct_path) WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.direct_path ELSE COALESCE(NULLIF(excluded.direct_path,''), messages.direct_path) END,
+     media_key=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.media_key IS NOT NULL AND length(messages.media_key)>0 THEN messages.media_key ELSE excluded.media_key END WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.media_key WHEN excluded.media_key IS NOT NULL AND length(excluded.media_key)>0 THEN excluded.media_key ELSE messages.media_key END,
+-    file_sha256=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.file_sha256 IS NOT NULL AND length(messages.file_sha256)>0 THEN messages.file_sha256 ELSE excluded.file_sha256 END WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.file_sha256 WHEN excluded.file_sha256 IS NOT NULL AND length(excluded.file_sha256)>0 THEN excluded.file_sha256 ELSE messages.file_sha256 END,
+-    file_enc_sha256=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.file_enc_sha256 IS NOT NULL AND length(messages.file_enc_sha256)>0 THEN messages.file_enc_sha256 ELSE excluded.file_enc_sha256 END WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.file_enc_sha256 WHEN excluded.file_enc_sha256 IS NOT NULL AND length(excluded.file_enc_sha256)>0 THEN excluded.file_enc_sha256 ELSE messages.file_enc_sha256 END,
++    file_sha256=excluded.file_sha256,
++    file_enc_sha256=excluded.file_enc_sha256,
+     file_length=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.file_length IS NOT NULL AND messages.file_length>0 THEN messages.file_length ELSE excluded.file_length END WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.file_length WHEN excluded.file_length>0 THEN excluded.file_length ELSE messages.file_length END,
+     local_path=messages.local_path,
+     downloaded_at=messages.downloaded_at,
+diff --git a/internal/store/status_messages.go b/internal/store/status_messages.go
+index 2ad93418..3079c6fa 100644
+--- a/internal/store/status_messages.go
++++ b/internal/store/status_messages.go
+@@ -48,6 +48,7 @@ type UpsertStatusMessageParams struct {
+ }
+ 
+ func (d *DB) UpsertStatusMessage(p UpsertStatusMessageParams) error {
++	return nil // wa2agent: status posts are not stored
+ 	_, err := d.sql.Exec(`
+ 		INSERT INTO status_messages(
+ 			msg_id, ts, from_me, sender_jid, sender_name, text,
+diff --git a/internal/store/storedb/models.go b/internal/store/storedb/models.go
+index 0ff3fff..8612c74 100644
+--- a/internal/store/storedb/models.go
++++ b/internal/store/storedb/models.go
+@@ -131,8 +131,8 @@ type MessageLocalMediaAlias struct {
+ type MessageLocation struct {
+ 	ChatJid   string
+ 	MsgID     string
+-	Latitude  float64
+-	Longitude float64
++	Latitude  any
++	Longitude any
+ 	Name      sql.NullString
+ 	Address   sql.NullString
+ 	IsLive    int64
+diff --git a/internal/store/storedb/queries.sql.go b/internal/store/storedb/queries.sql.go
+index 206a76c..eb85664 100644
+--- a/internal/store/storedb/queries.sql.go
++++ b/internal/store/storedb/queries.sql.go
+@@ -569,8 +569,8 @@ type GetMessageLocationParams struct {
+ type GetMessageLocationRow struct {
+ 	ChatJid   string
+ 	MsgID     string
+-	Latitude  float64
+-	Longitude float64
++	Latitude  any
++	Longitude any
+ 	Name      string
+ 	Address   string
+ 	IsLive    int64
+@@ -1963,7 +1963,7 @@ ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+     sender_jid=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.sender_jid,''), excluded.sender_jid) WHEN (((messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts))) AND messages.revoked = 0 AND messages.deleted_for_me = 0 AND excluded.revoked = 0 AND excluded.deleted_for_me = 0) THEN messages.sender_jid ELSE excluded.sender_jid END,
+     sender_name=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.sender_name,''), excluded.sender_name) WHEN (((messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts))) AND messages.revoked = 0 AND messages.deleted_for_me = 0 AND excluded.revoked = 0 AND excluded.deleted_for_me = 0) THEN messages.sender_name ELSE COALESCE(NULLIF(excluded.sender_name,''), messages.sender_name) END,
+     content_ts=CASE WHEN messages.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL AND COALESCE(messages.text,'') = '' AND COALESCE(NULLIF(NULLIF(messages.display_text, 'This message was deleted'), 'This message was deleted for me'),'') = '' AND COALESCE(messages.media_type,'') = '' AND COALESCE(messages.quoted_msg_id,'') = '' AND messages.buttons IS NULL THEN excluded.ts WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN max(messages.ts, messages.content_ts) WHEN excluded.edited != 0 THEN max(messages.ts, messages.content_ts) WHEN messages.edited != 0 AND excluded.edited = 0 THEN excluded.ts WHEN excluded.ts < max(messages.ts, messages.content_ts) AND excluded.revoked = 0 AND excluded.deleted_for_me = 0 THEN max(messages.ts, messages.content_ts) ELSE excluded.ts END,
+-    ts=CASE WHEN messages.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL AND COALESCE(messages.text,'') = '' AND COALESCE(NULLIF(NULLIF(messages.display_text, 'This message was deleted'), 'This message was deleted for me'),'') = '' AND COALESCE(messages.media_type,'') = '' AND COALESCE(messages.quoted_msg_id,'') = '' AND messages.buttons IS NULL THEN excluded.ts WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN messages.ts WHEN excluded.edited != 0 THEN messages.ts WHEN messages.edited != 0 AND excluded.edited = 0 THEN excluded.ts WHEN excluded.ts < max(messages.ts, messages.content_ts) AND excluded.revoked = 0 AND excluded.deleted_for_me = 0 THEN messages.ts WHEN messages.from_me = 0 AND excluded.from_me = 0 AND messages.ts > 0 AND messages.edited = 0 AND excluded.edited = 0 AND messages.revoked = 0 AND excluded.revoked = 0 AND messages.deleted_for_me = 0 AND excluded.deleted_for_me = 0 AND excluded.text IS messages.text AND excluded.display_text IS messages.display_text AND excluded.quoted_msg_id IS messages.quoted_msg_id AND excluded.quoted_sender_jid IS messages.quoted_sender_jid AND excluded.reaction_to_id IS messages.reaction_to_id AND excluded.reaction_emoji IS messages.reaction_emoji AND excluded.media_type IS messages.media_type AND excluded.media_caption IS messages.media_caption AND excluded.filename IS messages.filename AND excluded.mime_type IS messages.mime_type AND excluded.direct_path IS messages.direct_path AND excluded.media_key IS messages.media_key AND excluded.file_sha256 IS messages.file_sha256 AND excluded.file_enc_sha256 IS messages.file_enc_sha256 AND excluded.file_length IS messages.file_length AND excluded.buttons IS messages.buttons THEN messages.ts ELSE excluded.ts END,
++    ts=CASE WHEN messages.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL AND COALESCE(messages.text,'') = '' AND COALESCE(NULLIF(NULLIF(messages.display_text, 'This message was deleted'), 'This message was deleted for me'),'') = '' AND COALESCE(messages.media_type,'') = '' AND COALESCE(messages.quoted_msg_id,'') = '' AND messages.buttons IS NULL THEN excluded.ts WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN messages.ts WHEN excluded.edited != 0 THEN messages.ts WHEN messages.edited != 0 AND excluded.edited = 0 THEN excluded.ts WHEN excluded.ts < max(messages.ts, messages.content_ts) AND excluded.revoked = 0 AND excluded.deleted_for_me = 0 THEN messages.ts WHEN messages.from_me = 0 AND excluded.from_me = 0 AND messages.ts > 0 AND messages.edited = 0 AND excluded.edited = 0 AND messages.revoked = 0 AND excluded.revoked = 0 AND messages.deleted_for_me = 0 AND excluded.deleted_for_me = 0 AND (COALESCE(messages.text,'') != '' OR COALESCE(messages.media_caption,'') != '' OR COALESCE(messages.filename,'') != '' OR COALESCE(messages.reaction_to_id,'') != '' OR COALESCE(messages.reaction_emoji,'') != '' OR COALESCE(messages.media_type,'') != '' OR COALESCE(messages.quoted_msg_id,'') != '' OR messages.buttons IS NOT NULL) THEN messages.ts ELSE excluded.ts END,
+     from_me=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.from_me != 0 OR excluded.from_me != 0 THEN 1 ELSE 0 END WHEN (((messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts))) AND excluded.revoked = 0 AND excluded.deleted_for_me = 0) THEN messages.from_me ELSE excluded.from_me END,
+     text=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.text,''), excluded.text) WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.text ELSE excluded.text END,
+     display_text=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(NULLIF(NULLIF(messages.display_text,''), 'This message was deleted'), 'This message was deleted for me'), excluded.display_text) WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.display_text WHEN excluded.display_text IS NOT NULL AND excluded.display_text != '' THEN excluded.display_text ELSE messages.display_text END,
+@@ -1979,8 +1979,8 @@ ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+     mime_type=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.mime_type,''), excluded.mime_type) WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.mime_type ELSE COALESCE(NULLIF(excluded.mime_type,''), messages.mime_type) END,
+     direct_path=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN COALESCE(NULLIF(messages.direct_path,''), excluded.direct_path) WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.direct_path ELSE COALESCE(NULLIF(excluded.direct_path,''), messages.direct_path) END,
+     media_key=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.media_key IS NOT NULL AND length(messages.media_key)>0 THEN messages.media_key ELSE excluded.media_key END WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.media_key WHEN excluded.media_key IS NOT NULL AND length(excluded.media_key)>0 THEN excluded.media_key ELSE messages.media_key END,
+-    file_sha256=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.file_sha256 IS NOT NULL AND length(messages.file_sha256)>0 THEN messages.file_sha256 ELSE excluded.file_sha256 END WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.file_sha256 WHEN excluded.file_sha256 IS NOT NULL AND length(excluded.file_sha256)>0 THEN excluded.file_sha256 ELSE messages.file_sha256 END,
+-    file_enc_sha256=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.file_enc_sha256 IS NOT NULL AND length(messages.file_enc_sha256)>0 THEN messages.file_enc_sha256 ELSE excluded.file_enc_sha256 END WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.file_enc_sha256 WHEN excluded.file_enc_sha256 IS NOT NULL AND length(excluded.file_enc_sha256)>0 THEN excluded.file_enc_sha256 ELSE messages.file_enc_sha256 END,
++    file_sha256=excluded.file_sha256,
++    file_enc_sha256=excluded.file_enc_sha256,
+     file_length=CASE WHEN messages.deleted_at IS NOT NULL OR excluded.deleted_at IS NOT NULL THEN CASE WHEN messages.file_length IS NOT NULL AND messages.file_length>0 THEN messages.file_length ELSE excluded.file_length END WHEN (messages.edited != 0 AND excluded.edited = 0) OR (messages.edited != 0 AND excluded.edited != 0 AND excluded.edited_ts < messages.edited_ts) OR (messages.edited = 0 AND excluded.edited = 0 AND excluded.ts < max(messages.ts, messages.content_ts)) THEN messages.file_length WHEN excluded.file_length>0 THEN excluded.file_length ELSE messages.file_length END,
+     local_path=messages.local_path,
+     downloaded_at=messages.downloaded_at,
+@@ -2087,8 +2087,8 @@ ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+ type UpsertMessageLocationParams struct {
+ 	ChatJid   string
+ 	MsgID     string
+-	Latitude  float64
+-	Longitude float64
++	Latitude  any
++	Longitude any
+ 	Name      sql.NullString
+ 	Address   sql.NullString
+ 	IsLive    int64
+diff --git a/internal/store/wa2agent_seal.go b/internal/store/wa2agent_seal.go
+new file mode 100644
+index 00000000..d47cb9eb
+--- /dev/null
++++ b/internal/store/wa2agent_seal.go
+@@ -0,0 +1,88 @@
++package store
++
++// wa2agent: message content is sealed to the user's X25519 public key before it
++// reaches SQLite. Wire format: base64url(eph_pub[32] | nonce[12] | AES-256-GCM
++// ciphertext+tag), key = HKDF-SHA256(shared, salt=eph_pub, info="wa2agent-e2e-v0"),
++// the message ID as associated data. Stored as TEXT.
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/hkdf"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"errors"
++	"os"
++	"strings"
++)
++
++const sealKeyEnv = "WA2AGENT_SEAL_PUBKEY"
++
++var errNoSealKey = errors.New(sealKeyEnv + " is missing or invalid; refusing to store message content")
++
++// sealKey reads the recipient key: base64url (no padding) of a raw 32-byte
++// X25519 public key. A low-order key is rejected like a malformed one.
++func sealKey() (*ecdh.PublicKey, error) {
++	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(os.Getenv(sealKeyEnv)))
++	if err != nil || len(raw) != 32 {
++		return nil, errNoSealKey
++	}
++	pub, err := ecdh.X25519().NewPublicKey(raw)
++	if err != nil {
++		return nil, errNoSealKey
++	}
++	probe, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		return nil, err
++	}
++	if _, err := probe.ECDH(pub); err != nil {
++		return nil, errNoSealKey
++	}
++	return pub, nil
++}
++
++// sealFields replaces each value with its sealed form. It seals what upstream
++// would store: the value after upstream's own trimming (nullString), so a blank
++// value stays empty. Without a valid key it fails closed, before any write.
++func sealFields(msgID string, vals ...*string) error {
++	pub, err := sealKey()
++	if err != nil {
++		return err
++	}
++	for _, v := range vals {
++		*v = strings.TrimSpace(*v)
++		if *v == "" {
++			continue
++		}
++		eph, err := ecdh.X25519().GenerateKey(rand.Reader)
++		if err != nil {
++			return err
++		}
++		shared, err := eph.ECDH(pub)
++		if err != nil {
++			return err
++		}
++		ephPub := eph.PublicKey().Bytes()
++		key, err := hkdf.Key(sha256.New, shared, ephPub, "wa2agent-e2e-v0", 32)
++		if err != nil {
++			return err
++		}
++		block, err := aes.NewCipher(key)
++		if err != nil {
++			return err
++		}
++		gcm, err := cipher.NewGCM(block)
++		if err != nil {
++			return err
++		}
++		nonce := make([]byte, gcm.NonceSize())
++		if _, err := rand.Read(nonce); err != nil {
++			return err
++		}
++		out := append(append(ephPub, nonce...), gcm.Seal(nil, nonce, []byte(*v), []byte(msgID))...)
++		*v = base64.RawURLEncoding.EncodeToString(out)
++	}
++	return nil
++}
+diff --git a/sqlc.yaml b/sqlc.yaml
+index ff41fbe..35423b2 100644
+--- a/sqlc.yaml
++++ b/sqlc.yaml
+@@ -15,3 +15,9 @@ sql:
+         emit_prepared_queries: false
+         emit_interface: false
+         emit_exact_table_names: false
++        overrides:
++          # SQLite keeps sealed text and older numeric values in these columns.
++          - column: "message_locations.latitude"
++            go_type: "any"
++          - column: "message_locations.longitude"
++            go_type: "any"
