@@ -1,0 +1,211 @@
+diff --git a/internal/app/sync.go b/internal/app/sync.go
+index 6e700b0..f057973 100644
+--- a/internal/app/sync.go
++++ b/internal/app/sync.go
+@@ -432,14 +432,18 @@ func (a *App) storeParsedMessage(ctx context.Context, pm wa.ParsedMessage, optio
+ 	if pm.Chat.Server == types.DefaultUserServer {
+ 		chat := canonicalJID(pm.Chat)
+ 		if info, err := a.wa.GetContact(ctx, chat); err == nil {
+-			_ = a.db.UpsertContact(
++			if err := a.db.UpsertContact(
+ 				chat.String(),
+ 				chat.User,
+ 				info.PushName,
+ 				info.FullName,
+ 				info.FirstName,
+ 				info.BusinessName,
+-			)
++			); err != nil {
++				a.emitWarning("contact_store_failed", "contact storage failed", nil)
++			}
++		} else {
++			a.emitWarning("contact_lookup_failed", "contact lookup failed", nil)
+ 		}
+ 	}
+ 
+diff --git a/internal/app/sync_events.go b/internal/app/sync_events.go
+index 96421dc..1d4ec49 100644
+--- a/internal/app/sync_events.go
++++ b/internal/app/sync_events.go
+@@ -928,10 +928,22 @@ func (a *App) emitSyncProgress(total int64) {
+ }
+ 
+ func (a *App) storeParsedMessageForSync(ctx context.Context, pm wa.ParsedMessage, options messageStoreOptions, limits ...*syncStorageLimits) error {
++	var err error
+ 	if len(limits) > 0 && limits[0] != nil {
+-		return limits[0].StoreParsedMessage(ctx, pm, options)
++		err = limits[0].StoreParsedMessage(ctx, pm, options)
++	} else {
++		err = a.storeParsedMessage(ctx, pm, options)
++	}
++	if err != nil {
++		// Keep writer errors content-free and fail the entire sync.
++		failure := errors.New("message storage failed")
++		a.emitEvent("error", map[string]any{"code": "message_store_failed", "message": failure.Error()})
++		if len(limits) > 0 && limits[0] != nil {
++			limits[0].setErr(failure)
++		}
++		return failure
+ 	}
+-	return a.storeParsedMessage(ctx, pm, options)
++	return nil
+ }
+ 
+ func (a *App) decryptEncryptedReaction(ctx context.Context, pm *wa.ParsedMessage, msg *events.Message) {
+diff --git a/internal/app/wa2agent_observability_test.go b/internal/app/wa2agent_observability_test.go
+new file mode 100644
+index 0000000..49ee59d
+--- /dev/null
++++ b/internal/app/wa2agent_observability_test.go
+@@ -0,0 +1,151 @@
++package app
++
++import (
++	"bytes"
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/openclaw/wacli/internal/out"
++	"github.com/openclaw/wacli/internal/wa"
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/types"
++	"go.mau.fi/whatsmeow/types/events"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestWa2agentWriterFailure(t *testing.T) {
++	for _, withLimits := range []bool{false, true} {
++		t.Run(map[bool]string{false: "without_limits", true: "with_limits"}[withLimits], func(t *testing.T) {
++			a := newTestApp(t)
++			a.wa = newFakeWA()
++			var output bytes.Buffer
++			a.opts.Events = out.NewEventWriter(&output, true)
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			pm := wa.ParsedMessage{Chat: types.JID{User: "synthetic-private-contact", Server: types.DefaultUserServer}, ID: "synthetic-private-id", Text: "synthetic-private-message", Timestamp: time.Now()}
++			if err := a.storeParsedMessageForSync(ctx, pm, messageStoreOptions{}); err != nil {
++				t.Fatalf("real writer positive control: %v", err)
++			}
++			if err := a.db.Close(); err != nil {
++				t.Fatal(err)
++			}
++			var limits []*syncStorageLimits
++			if withLimits {
++				limits = []*syncStorageLimits{{app: a, cancel: cancel}}
++			}
++			if err := a.storeParsedMessageForSync(ctx, pm, messageStoreOptions{}, limits...); err == nil {
++				t.Fatal("closed writer succeeded")
++			}
++			var event struct {
++				Event string            `json:"event"`
++				Data  map[string]string `json:"data"`
++			}
++			if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &event); err != nil {
++				t.Fatalf("missing visible error event: %v: %s", err, &output)
++			}
++			if event.Event != "error" || event.Data["code"] != "message_store_failed" || event.Data["message"] != "message storage failed" {
++				t.Fatalf("unexpected event: %+v", event)
++			}
++			if strings.Contains(output.String(), "synthetic-private") {
++				t.Fatal("event exposes message or contact")
++			}
++			if withLimits && (limits[0].Err() == nil || ctx.Err() == nil) {
++				t.Fatal("writer failure did not latch and cancel sync")
++			}
++		})
++	}
++}
++
++func TestWa2agentSyncWriterFailure(t *testing.T) {
++	for _, mode := range []string{"live", "history"} {
++		t.Run(mode, func(t *testing.T) {
++			a := newTestApp(t)
++			f := newFakeWA()
++			a.wa = f
++			var output bytes.Buffer
++			a.opts.Events = out.NewEventWriter(&output, true)
++			chat := types.JID{User: "synthetic-private-contact", Server: types.DefaultUserServer}
++			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++			defer cancel()
++			result, err := a.Sync(ctx, SyncOptions{Mode: SyncModeFollow, AfterConnect: func(context.Context) error {
++				if err := a.db.Close(); err != nil {
++					return err
++				}
++				if mode == "history" {
++					f.emit(historySyncWithTextMessages(chat, time.Now(), "synthetic-private-id"))
++				} else {
++					f.emit(&events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, ID: "synthetic-private-id", Timestamp: time.Now()}, Message: &waE2E.Message{Conversation: proto.String("synthetic-private-message")}})
++				}
++				return nil
++			}})
++			if err == nil || !strings.Contains(err.Error(), "message storage failed") {
++				t.Fatalf("sync swallowed writer failure: result=%+v error=%v", result, err)
++			}
++			if result.MessagesStored != 0 {
++				t.Fatalf("failed message counted: %+v", result)
++			}
++			if !strings.Contains(output.String(), "message_store_failed") {
++				t.Fatalf("sync lacked visible error: %s", &output)
++			}
++			if strings.Contains(output.String(), "synthetic-private") {
++				t.Fatal("sync event exposes message or contact")
++			}
++		})
++	}
++}
++
++type wa2agentContactLookupFailure struct{ *fakeWA }
++
++func (f wa2agentContactLookupFailure) GetContact(context.Context, types.JID) (types.ContactInfo, error) {
++	return types.ContactInfo{}, errors.New("synthetic-private-lookup-error")
++}
++
++func TestWa2agentContactFailures(t *testing.T) {
++	for _, code := range []string{"contact_store_failed", "contact_lookup_failed"} {
++		t.Run(code, func(t *testing.T) {
++			a := newTestApp(t)
++			f := newFakeWA()
++			a.wa = f
++			var output bytes.Buffer
++			a.opts.Events = out.NewEventWriter(&output, true)
++			if code == "contact_store_failed" {
++				db, err := sql.Open("sqlite3", filepath.Join(a.StoreDir(), "wacli.db"))
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer db.Close()
++				if _, err := db.Exec("CREATE TRIGGER fail_contact BEFORE INSERT ON contacts BEGIN SELECT RAISE(ABORT,'synthetic-private-contact-write'); END"); err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				a.wa = wa2agentContactLookupFailure{f}
++			}
++			pm := wa.ParsedMessage{Chat: types.JID{User: "synthetic-private-contact", Server: types.DefaultUserServer}, ID: "synthetic-private-id", Text: "synthetic-private-message", Timestamp: time.Now()}
++			if err := a.storeParsedMessageForSync(context.Background(), pm, messageStoreOptions{}); err != nil {
++				t.Fatalf("optional contact error prevented message write: %v", err)
++			}
++			if n, err := a.db.CountMessages(); err != nil || n != 1 {
++				t.Fatalf("message not stored: n=%d err=%v", n, err)
++			}
++			var event struct {
++				Event string            `json:"event"`
++				Data  map[string]string `json:"data"`
++			}
++			if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &event); err != nil {
++				t.Fatalf("missing contact warning: %v: %s", err, &output)
++			}
++			if event.Event != "warning" || event.Data["code"] != code {
++				t.Fatalf("unexpected contact warning: %+v", event)
++			}
++			if strings.Contains(output.String(), "synthetic-private") {
++				t.Fatal("contact warning leaked source data")
++			}
++		})
++	}
++}

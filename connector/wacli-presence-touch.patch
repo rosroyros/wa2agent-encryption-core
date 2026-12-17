@@ -1,0 +1,192 @@
+diff --git a/cmd/wacli/sync.go b/cmd/wacli/sync.go
+index 52b0a38..0fd0f3b 100644
+--- a/cmd/wacli/sync.go
++++ b/cmd/wacli/sync.go
+@@ -145,7 +145,7 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
+ 	cmd.Flags().DurationVar(&idleExit, "idle-exit", 30*time.Second, "exit after being idle (once mode)")
+ 	cmd.Flags().DurationVar(&maxReconnect, "max-reconnect", 5*time.Minute, "give up reconnecting after this duration (0 = unlimited)")
+ 	cmd.Flags().DurationVar(&staleThreshold, "stale-threshold", 0, "force reconnect when keepalive failures last this long in follow mode (1s-<2m20s, 0 = disabled)")
+-	cmd.Flags().StringVar(&presenceModeFlag, "presence-mode", string(appPkg.SyncPresenceModeNormal), "global sync presence behavior: normal or quiet")
++	cmd.Flags().StringVar(&presenceModeFlag, "presence-mode", string(appPkg.SyncPresenceModeNormal), "global sync presence behavior: normal, quiet or touch")
+ 	cmd.Flags().StringVar(&sendSpacingFlag, "send-spacing", "", "pace delegated sends in follow mode by a fixed duration or random min-max range (e.g. 2s or 500ms-5s; default: disabled)")
+ 	cmd.Flags().BoolVar(&downloadMedia, "download-media", false, "download media in the background during sync")
+ 	cmd.Flags().BoolVar(&refreshContacts, "refresh-contacts", false, "refresh contacts from session store into local DB")
+diff --git a/cmd/wacli/sync_test.go b/cmd/wacli/sync_test.go
+index f3109aa..4397f4c 100644
+--- a/cmd/wacli/sync_test.go
++++ b/cmd/wacli/sync_test.go
+@@ -70,7 +70,7 @@ func TestSyncCommandRejectsInvalidPresenceMode(t *testing.T) {
+ 	cmd.SetArgs([]string{"--presence-mode", "loud"})
+ 
+ 	err := cmd.Execute()
+-	if err == nil || !strings.Contains(err.Error(), "--presence-mode must be one of: normal, quiet") {
++	if err == nil || !strings.Contains(err.Error(), "--presence-mode must be one of: normal, quiet, touch") {
+ 		t.Fatalf("expected presence-mode validation error, got %v", err)
+ 	}
+ }
+diff --git a/internal/app/sync.go b/internal/app/sync.go
+index f057973..050b21f 100644
+--- a/internal/app/sync.go
++++ b/internal/app/sync.go
+@@ -39,6 +39,11 @@ type SyncPresenceMode string
+ const (
+ 	SyncPresenceModeNormal SyncPresenceMode = "normal"
+ 	SyncPresenceModeQuiet  SyncPresenceMode = "quiet"
++	// Touch is quiet, except that a live message the owner sent from another
++	// device within the last minute marks this device available for a few
++	// seconds, once per sync. The owner is online then anyway, and WhatsApp
++	// sees the linked device as active (wa2agent, 2 December).
++	SyncPresenceModeTouch SyncPresenceMode = "touch"
+ )
+ 
+ func ParseSyncPresenceMode(value string) (SyncPresenceMode, error) {
+@@ -47,13 +52,15 @@ func ParseSyncPresenceMode(value string) (SyncPresenceMode, error) {
+ 		return SyncPresenceModeNormal, nil
+ 	case SyncPresenceModeQuiet:
+ 		return SyncPresenceModeQuiet, nil
++	case SyncPresenceModeTouch:
++		return SyncPresenceModeTouch, nil
+ 	default:
+-		return "", fmt.Errorf("--presence-mode must be one of: normal, quiet")
++		return "", fmt.Errorf("--presence-mode must be one of: normal, quiet, touch")
+ 	}
+ }
+ 
+ func (m SyncPresenceMode) SendsAvailablePresence() bool {
+-	return m != SyncPresenceModeQuiet
++	return m != SyncPresenceModeQuiet && m != SyncPresenceModeTouch
+ }
+ 
+ type SyncOptions struct {
+diff --git a/internal/app/sync_events.go b/internal/app/sync_events.go
+index 1d4ec49..14c7d66 100644
+--- a/internal/app/sync_events.go
++++ b/internal/app/sync_events.go
+@@ -50,6 +50,32 @@ type staleReconnectRequest struct {
+ type syncPresence struct {
+ 	mu             sync.Mutex
+ 	cleanupStarted bool
++	touched        bool
++}
++
++// touchWindow is how recent an owner's own message must be for touch mode.
++const touchWindow = time.Minute
++
++// touchPresence marks the device available for a few seconds, once per sync,
++// then unavailable again unless the sync cleanup already did so.
++func (a *App) touchPresence(ps *syncPresence) {
++	ps.mu.Lock()
++	if ps.cleanupStarted || ps.touched {
++		ps.mu.Unlock()
++		return
++	}
++	ps.touched = true
++	a.sendPresenceBounded(types.PresenceAvailable)
++	ps.mu.Unlock()
++	a.emitOrPrint("presence_touched", nil, "\nPresence touched.\n")
++	go func() {
++		time.Sleep(5 * time.Second)
++		ps.mu.Lock()
++		defer ps.mu.Unlock()
++		if !ps.cleanupStarted {
++			a.sendPresenceBounded(types.PresenceUnavailable)
++		}
++	}()
+ }
+ 
+ func (a *App) addSyncEventHandler(ctx context.Context, opts SyncOptions, messagesStored, lastEvent *atomic.Int64, disconnected chan<- struct{}, loggedOut chan<- struct{}, staleReconnect chan<- staleReconnectRequest, enqueueMedia func(string, string), enqueueWebhook func(syncWebhookEvent), limits *syncStorageLimits, ps *syncPresence, mediaQ *mediaQueue) (uint32, *sync.Map) {
+@@ -104,6 +130,11 @@ func (a *App) addSyncEventHandler(ctx context.Context, opts SyncOptions, message
+ 				a.downloadAndHandleHistorySync(ctx, opts, notif, messagesStored, lastEvent, enqueueMedia, limits)
+ 				return
+ 			}
++			if opts.PresenceMode == SyncPresenceModeTouch && v.Info.IsFromMe {
++				if age := nowUTC().Sub(v.Info.Timestamp); age < touchWindow && age > -touchWindow {
++					a.touchPresence(ps)
++				}
++			}
+ 			a.handleLiveSyncMessage(ctx, opts, v, messagesStored, enqueueMedia, enqueueWebhookMessage, limits)
+ 		case *events.CallOffer, *events.CallAccept, *events.CallPreAccept, *events.CallTransport,
+ 			*events.CallOfferNotice, *events.CallRelayLatency, *events.CallTerminate, *events.CallReject:
+diff --git a/internal/app/sync_presence_touch_test.go b/internal/app/sync_presence_touch_test.go
+new file mode 100644
+index 0000000..384b8a4
+--- /dev/null
++++ b/internal/app/sync_presence_touch_test.go
+@@ -0,0 +1,77 @@
++package app
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/types"
++	"go.mau.fi/whatsmeow/types/events"
++	"google.golang.org/protobuf/proto"
++)
++
++func touchMessage(id string, fromMe bool, age time.Duration) *events.Message {
++	chat := types.NewJID("15550000001", types.DefaultUserServer)
++	return &events.Message{
++		Info: types.MessageInfo{
++			MessageSource: types.MessageSource{Chat: chat, Sender: chat, IsFromMe: fromMe},
++			ID:            id,
++			Timestamp:     time.Now().UTC().Add(-age),
++		},
++		Message: &waE2E.Message{Conversation: proto.String("synthetic")},
++	}
++}
++
++// wa2agent, 2 December: touch mode marks the device available only for a
++// fresh message the owner sent, once per sync, and quiet otherwise.
++func TestWa2agentSyncTouchPresenceMode(t *testing.T) {
++	tests := []struct {
++		name   string
++		events []any
++		want   []types.Presence
++	}{
++		{"fresh own message", []any{touchMessage("A1", true, 5*time.Second)}, []types.Presence{types.PresenceAvailable, types.PresenceUnavailable}},
++		{"old own message", []any{touchMessage("A1", true, 2*time.Minute)}, []types.Presence{types.PresenceUnavailable}},
++		{"someone else's message", []any{touchMessage("A1", false, time.Second)}, []types.Presence{types.PresenceUnavailable}},
++		{"no message", nil, []types.Presence{types.PresenceUnavailable}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			a := newTestApp(t)
++			f := newFakeWA()
++			f.connectEvents = tt.events
++			a.wa = f
++			captureStderr(t, func() {
++				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++				defer cancel()
++				// The fake store refuses these synthetic live messages; only
++				// the presence calls matter here.
++				if _, err := a.Sync(ctx, SyncOptions{Mode: SyncModeOnce, IdleExit: time.Millisecond, PresenceMode: SyncPresenceModeTouch}); err != nil && err.Error() != "message storage failed" {
++					t.Fatalf("Sync: %v", err)
++				}
++			})
++			assertPresenceCalls(t, f, tt.want...)
++		})
++	}
++}
++
++// One touch per sync: a second fresh message sends nothing more, and the
++// device goes unavailable again after a few seconds.
++func TestWa2agentTouchPresenceOncePerSyncThenUnavailable(t *testing.T) {
++	a := newTestApp(t)
++	f := newFakeWA()
++	a.wa = f
++	ps := &syncPresence{}
++	captureStderr(t, func() {
++		a.touchPresence(ps)
++		a.touchPresence(ps)
++	})
++	assertPresenceCalls(t, f, types.PresenceAvailable)
++	time.Sleep(5500 * time.Millisecond)
++	assertPresenceCalls(t, f, types.PresenceAvailable, types.PresenceUnavailable)
++	ps.cleanupStarted = true
++	ps.touched = false
++	a.touchPresence(ps)
++	assertPresenceCalls(t, f, types.PresenceAvailable, types.PresenceUnavailable)
++}
