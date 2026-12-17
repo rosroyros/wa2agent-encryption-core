@@ -98,7 +98,13 @@ func (s *Store) EnrollSealKeyReplacing(ctx context.Context, token, publicKey str
 	if err != nil {
 		return false, err
 	}
-	return replaced, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if replaced {
+		s.dropAllPending()
+	}
+	return replaced, nil
 }
 
 // storeSealKey sets the public key inside tx and reports whether an earlier,

@@ -485,14 +485,19 @@
       if (kept) return fail('rekey_unclear');
       return show('result', 'Could not confirm that your vault saved the new key, and this browser could not keep it. Save this key now, like a password; it is shown only once: ' + pair.privateKey, true);
     }
+    // 503 key_saved: the vault saved the key but could not confirm that
+    // collection restarted on it. Keep the key; do not claim it is in use.
+    const unconfirmed = !response.ok;
     if (kept) {
       try {
         await keyStore.promote(pair.publicKey);
         state.stored = await keyStore.load();
+        if (unconfirmed) return show('result', 'Your vault saved the new key, and this browser keeps it. But the vault could not confirm that WhatsApp collection restarted with it. Email info@wa2agent.link so we can check your vault.', true);
         return show('result', 'New key created and kept in this browser. New messages are encrypted to it. If this browser had your previous key, it keeps it, so older messages still open here. Fetch the messages from your vault again for a new reading link.', false);
       } catch (_) { /* fall through: show the key */ }
     }
-    show('result', 'New key created, but this browser could not keep it. Save this key now, like a password; it is shown only once: ' + pair.privateKey, true);
+    const lead = unconfirmed ? 'Your vault saved the new key, but could not confirm that WhatsApp collection restarted with it. Email info@wa2agent.link. This browser could not keep the key.' : 'New key created, but this browser could not keep it.';
+    show('result', lead + ' Save this key now, like a password; it is shown only once: ' + pair.privateKey, true);
   }
 
   async function start() {
@@ -510,8 +515,16 @@
     $('older').addEventListener('click', onOlder);
     if (!(await supportsX25519())) return fail('no_x25519');
     if (params.has('rekey')) {
-      state.busy = true;
-      try { await rekey(params.get('rekey') || ''); } finally { state.busy = false; }
+      // Nothing changes until the owner confirms: an agent made this link,
+      // and a new key ends every assistant connection.
+      show('result', 'An agent asked to replace your vault\'s encryption key. Continue only if you asked for this. A new key ends every assistant connection. If this browser has your current key, it keeps it for older messages.', false);
+      const confirm = $('rekey-confirm');
+      confirm.hidden = false;
+      confirm.onclick = async () => {
+        confirm.hidden = true;
+        state.busy = true;
+        try { await rekey(params.get('rekey') || ''); } finally { state.busy = false; }
+      };
       return;
     }
     state.stored = await keyStore.load();

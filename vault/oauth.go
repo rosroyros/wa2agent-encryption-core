@@ -184,13 +184,38 @@ func (s *Store) putPendingSecret(hash, secret []byte, expires int64) {
 	if s.pending == nil {
 		s.pending = make(map[[32]byte]pendingSecret)
 	}
+	s.prunePendingLocked(now)
+	s.pending[key] = pendingSecret{secret: append([]byte(nil), secret...), expires: expires}
+}
+
+// prunePendingLocked forgets expired secrets. The caller holds pendingMu.
+func (s *Store) prunePendingLocked(now int64) {
 	for k, p := range s.pending {
 		if p.expires <= now {
 			clear(p.secret)
 			delete(s.pending, k)
 		}
 	}
-	s.pending[key] = pendingSecret{secret: append([]byte(nil), secret...), expires: expires}
+}
+
+// keepOnlyPending forgets every secret whose ticket or code row is gone, for
+// example a ticket replaced by a retried Allow or a disconnected assistant.
+// live holds the hashes still in oauth_codes.
+func (s *Store) keepOnlyPending(live map[[32]byte]bool) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	for k, p := range s.pending {
+		if !live[k] {
+			clear(p.secret)
+			delete(s.pending, k)
+		}
+	}
+}
+
+// dropAllPending forgets every in-memory grant secret, after all assistant
+// access ends (revocation or a new vault key).
+func (s *Store) dropAllPending() {
+	s.keepOnlyPending(nil)
 }
 
 // takePendingSecret removes and returns the secret for a consumed ticket or
@@ -200,9 +225,11 @@ func (s *Store) takePendingSecret(hash []byte) []byte {
 	copy(key[:], hash)
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
+	now := s.now().Unix()
 	p, ok := s.pending[key]
 	delete(s.pending, key)
-	if !ok || p.expires <= s.now().Unix() {
+	s.prunePendingLocked(now)
+	if !ok || p.expires <= now {
 		clear(p.secret)
 		return nil
 	}
@@ -514,6 +541,25 @@ func (s *Store) saveOAuthCode(ctx context.Context, tx *sql.Tx, hash, secret []by
 		return fmt.Errorf("save authorization code: %w", err)
 	}
 	s.putPendingSecret(hash, secret, expiry)
+	rows, err := tx.QueryContext(ctx, `SELECT hash FROM oauth_codes`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	live := map[[32]byte]bool{}
+	for rows.Next() {
+		var h []byte
+		if err := rows.Scan(&h); err != nil {
+			return err
+		}
+		var k [32]byte
+		copy(k[:], h)
+		live[k] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	s.keepOnlyPending(live)
 	return nil
 }
 
@@ -584,7 +630,7 @@ func grantMaterial(ctx context.Context, q interface {
 	return state, key, nil, err
 }
 
-func (s *Store) issueOAuthTokens(ctx context.Context, tx *sql.Tx, route string, secret []byte, grantID int64) (OAuthTokens, error) {
+func (s *Store) issueOAuthTokens(ctx context.Context, tx *sql.Tx, route string, secret []byte, grantID int64, parent []byte) (OAuthTokens, error) {
 	access, accessHash, err := newOAuthValue(oauthTokenPrefix, route, secret)
 	if err != nil {
 		return OAuthTokens{}, err
@@ -597,7 +643,7 @@ func (s *Store) issueOAuthTokens(ctx context.Context, tx *sql.Tx, route string, 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_tokens WHERE expires<=?`, now.Unix()); err != nil {
 		return OAuthTokens{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO oauth_tokens(hash,kind,expires,grant_id) VALUES(?,'access',?,?),(?,'refresh',?,?)`, accessHash, now.Add(OAuthAccessTTL).Unix(), grantID, refreshHash, now.Add(OAuthRefreshTTL).Unix(), grantID); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO oauth_tokens(hash,kind,expires,grant_id,parent) VALUES(?,'access',?,?,?),(?,'refresh',?,?,?)`, accessHash, now.Add(OAuthAccessTTL).Unix(), grantID, parent, refreshHash, now.Add(OAuthRefreshTTL).Unix(), grantID, parent); err != nil {
 		return OAuthTokens{}, fmt.Errorf("save assistant tokens: %w", err)
 	}
 	return OAuthTokens{AccessToken: access, RefreshToken: refresh, ExpiresIn: int(OAuthAccessTTL.Seconds())}, nil
@@ -645,7 +691,7 @@ func (s *Store) ExchangeOAuthCode(ctx context.Context, code, verifier, redirectU
 		}
 		return OAuthTokens{}, ErrInvalidCredential
 	}
-	tokens, err := s.issueOAuthTokens(ctx, tx, OAuthTokenRoute(code), secret, grantID)
+	tokens, err := s.issueOAuthTokens(ctx, tx, OAuthTokenRoute(code), secret, grantID, nil)
 	if err != nil {
 		return OAuthTokens{}, err
 	}
@@ -693,11 +739,17 @@ func (s *Store) RefreshOAuth(ctx context.Context, refresh string) (OAuthTokens, 
 		if _, err := tx.ExecContext(ctx, `UPDATE oauth_tokens SET used_at=? WHERE hash=?`, now, hash); err != nil {
 			return OAuthTokens{}, err
 		}
+	} else {
+		// A retry inside the grace window: end the pair the first use issued,
+		// so only one branch of tokens stays valid.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_tokens WHERE parent=?`, hash); err != nil {
+			return OAuthTokens{}, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE oauth_grant SET last_used=? WHERE id=?`, now, grantID); err != nil {
 		return OAuthTokens{}, err
 	}
-	tokens, err := s.issueOAuthTokens(ctx, tx, OAuthTokenRoute(refresh), secret, grantID)
+	tokens, err := s.issueOAuthTokens(ctx, tx, OAuthTokenRoute(refresh), secret, grantID, hash)
 	if err != nil {
 		return OAuthTokens{}, err
 	}

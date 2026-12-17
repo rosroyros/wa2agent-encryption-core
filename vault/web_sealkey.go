@@ -98,7 +98,7 @@ func (s *Server) replaceSealKey(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &input) {
 		return
 	}
-	replaced, err := s.cfg.Auth.ReplaceSealKey(r.Context(), input.Token, input.PublicKey)
+	_, err := s.cfg.Auth.ReplaceSealKey(r.Context(), input.Token, input.PublicKey)
 	switch {
 	case errors.Is(err, auth.ErrInvalidSealKey):
 		problem(w, 400, "The encryption key is not valid. Open the key link again.")
@@ -115,9 +115,9 @@ func (s *Server) replaceSealKey(w http.ResponseWriter, r *http.Request) {
 	// Restart first, so new messages stop going to the lost key at once, and
 	// send the notice in the background so mail never holds up the request.
 	restarted := s.restartForKey(r.Context())
-	if replaced {
-		go s.notifyKeyReplaced(context.WithoutCancel(r.Context()))
-	}
+	// A key link always emails the owner, also when it set the first key: an
+	// agent, not the owner, started it.
+	go s.notifyKeyReplaced(context.WithoutCancel(r.Context()))
 	if !restarted {
 		// The code tells the page that the key is saved and must be kept.
 		writeJSON(w, 503, map[string]string{"error": "The encryption key was saved, but the WhatsApp connection needs attention. Contact the operator.", "code": "key_saved"})

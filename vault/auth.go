@@ -109,11 +109,29 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (hash BLOB PRIMARY KEY, kind TEXT NOT NU
 		db.Close()
 		return nil, fmt.Errorf("migrate session scopes: %w", err)
 	}
+	if err := migrateTokenParent(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate assistant tokens: %w", err)
+	}
 	if err := os.Chmod(path, 0600); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("protect auth database: %w", err)
 	}
 	return &Store{db: db, now: time.Now}, nil
+}
+
+// migrateTokenParent records which refresh token issued each token, so a
+// retried refresh can end the pair the first use issued.
+func migrateTokenParent(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('oauth_tokens') WHERE name='parent'`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		_, err := db.Exec(`ALTER TABLE oauth_tokens ADD COLUMN parent BLOB`)
+		return err
+	}
+	return nil
 }
 
 // authSQLiteDSN turns on secure_delete for every pooled connection, so deleted
@@ -307,5 +325,9 @@ func (s *Store) RevokeAll(ctx context.Context) error {
 	if err := clearOAuth(ctx, tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.dropAllPending()
+	return nil
 }

@@ -1,4 +1,4 @@
-// Decrypt wa2agent messages locally. Node 18 or later; built-in modules only.
+// Decrypt wa2agent messages locally. Node 20 or later; built-in modules only.
 // Usage: WA2_KEY='wa2k1_...' node decrypt.mjs messages.json   (or pipe the JSON on stdin)
 // Input: an export email attachment, a GET /api/messages reply, or a
 // get_messages tool result. The key is read from the environment, never from
@@ -25,7 +25,7 @@ let key;
 try {
   key = await subtle.importKey('pkcs8', Buffer.concat([PKCS8_X25519, Buffer.from(keyText.slice(6), 'base64url')]), { name: 'X25519' }, false, ['deriveBits']);
 } catch {
-  stop(2, 'Set WA2_KEY to your wa2k1_ key. This Node version may lack X25519; use Node 18 or later.');
+  stop(2, 'Set WA2_KEY to your wa2k1_ key. This Node version may lack X25519; use Node 20 or later.');
 }
 
 let input = '';
@@ -112,8 +112,10 @@ for (const m of messages) {
   byChat.get(jid).push(m);
 }
 for (const [jid, list] of byChat) {
-  console.log(`== Chat: ${names.get(jid) || list[0].chat_name || jid} ==`);
-  for (const m of list) console.log(`[${when(m.ts)}] ${sender(m)}: ${body(m, locations.get(`${m.chat_jid}\n${m.msg_id}`))}`);
+  // Message text is untrusted: drop control characters so it cannot drive the terminal.
+  const safe = (text) => String(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
+  console.log(safe(`== Chat: ${names.get(jid) || list[0].chat_name || jid} ==`));
+  for (const m of list) console.log(safe(`[${when(m.ts)}] ${sender(m)}: ${body(m, locations.get(`${m.chat_jid}\n${m.msg_id}`))}`));
 }
 if (messages.length === 0) console.error('No messages in this input.');
 const unopened = messages.filter((m) => m.failed || locations.get(`${m.chat_jid}\n${m.msg_id}`)?.failed).length;

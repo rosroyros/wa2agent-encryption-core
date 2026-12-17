@@ -82,5 +82,11 @@ LEFT JOIN credentials c ON c.kind='agent' WHERE k.hash=? AND k.expires>?`, hash,
 	if err != nil {
 		return false, err
 	}
-	return replaced, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if replaced {
+		s.dropAllPending()
+	}
+	return replaced, nil
 }

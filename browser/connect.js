@@ -62,6 +62,8 @@
     if (!$('pair-step').hidden) timer = setInterval(async () => { try { update(await call('/api/status')); } catch (_) { $('pair-code').textContent = 'Reconnecting to your vault…'; } }, 3000);
   }
   $('sign-in').onclick = async () => { try { await call('/api/oauth/sign-in-code', {}); status.textContent = 'We emailed you a 6-digit code.'; $('signin-code-form').hidden = false; } catch (e) { error(e); } };
+  // Keep only digits (a pasted "123 456" still works) and send the form once all six are in.
+  $('signin-code').oninput = () => { const input = $('signin-code'); input.value = input.value.replace(/\D/g, '').slice(0, 6); if (input.value.length === 6) $('signin-code-form').requestSubmit(); };
   $('signin-code-form').onsubmit = async (e) => { e.preventDefault(); try { if (!portal) throw new Error('Sign-in is unavailable. Try again in a moment.'); const response = await fetch(new URL('/api/oauth/vault-check', portal), { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: $('signin-code').value }) }); const result = await response.json(); if (!response.ok) throw new Error(result.message || 'The code is invalid or expired.'); token = result.token; await check(); } catch (failure) { error(failure); } };
   $('cancel').onclick = () => back({ error: 'access_denied' });
   $('connect-form').onsubmit = async (e) => {

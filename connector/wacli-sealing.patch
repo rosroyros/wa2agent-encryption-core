@@ -1730,7 +1730,7 @@ new file mode 100644
 index 00000000..d47cb9eb
 --- /dev/null
 +++ b/internal/store/wa2agent_seal.go
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,89 @@
 +package store
 +
 +// wa2agent: message content is sealed to the user's X25519 public key before it
@@ -1780,6 +1780,7 @@ index 00000000..d47cb9eb
 +// would store: the value after upstream's own trimming (nullString), so a blank
 +// value stays empty. Without a valid key it fails closed, before any write.
 +func sealFields(msgID string, vals ...*string) error {
++	msgID = strings.TrimSpace(msgID) // seal with the ID as stored, which is trimmed
 +	pub, err := sealKey()
 +	if err != nil {
 +		return err
@@ -1833,3 +1834,63 @@ index ff41fbe..35423b2 100644
 +            go_type: "any"
 +          - column: "message_locations.longitude"
 +            go_type: "any"
+diff --git a/internal/store/wa2agent_seal_trim_test.go b/internal/store/wa2agent_seal_trim_test.go
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/internal/store/wa2agent_seal_trim_test.go
+@@ -0,0 +1,54 @@
++package store
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/hkdf"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"testing"
++)
++
++// A message ID with edge whitespace is stored trimmed, so it must be sealed
++// trimmed too, or the value never opens (Fable review, 17 December 2026).
++func TestWa2agentSealUsesTrimmedMessageID(t *testing.T) {
++	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(sealKeyEnv, base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()))
++	v := "synthetic text"
++	if err := sealFields("  id1 \n", &v); err != nil {
++		t.Fatal(err)
++	}
++	raw, err := base64.RawURLEncoding.DecodeString(v)
++	if err != nil || len(raw) < 44 {
++		t.Fatal("bad sealed value")
++	}
++	eph, err := ecdh.X25519().NewPublicKey(raw[:32])
++	if err != nil {
++		t.Fatal(err)
++	}
++	shared, err := priv.ECDH(eph)
++	if err != nil {
++		t.Fatal(err)
++	}
++	key, err := hkdf.Key(sha256.New, shared, raw[:32], "wa2agent-e2e-v0", 32)
++	if err != nil {
++		t.Fatal(err)
++	}
++	block, err := aes.NewCipher(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	gcm, err := cipher.NewGCM(block)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got, err := gcm.Open(nil, raw[32:44], raw[44:], []byte("id1"))
++	if err != nil || string(got) != "synthetic text" {
++		t.Fatal("value was not sealed with the trimmed message ID")
++	}
++}
