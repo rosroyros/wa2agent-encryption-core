@@ -263,8 +263,10 @@
   // next and, if it fits, becomes the key in use.
   async function promptOrOpen(prompt) {
     const pending = await keyStore.load(keyStore.PENDING);
-    if (!state.stored && !pending) return show('loaded', prompt, false);
-    for (const key of [state.stored, pending]) {
+    const old = await keyStore.loadOld();
+    if (!state.stored && !pending && !old.length) return show('loaded', prompt, false);
+    // Keys set aside after a key change still open messages sealed to them.
+    for (const key of [state.stored, pending, ...old]) {
       if (!key) continue;
       state.key = key;
       const result = await decryptAndShow();
@@ -485,9 +487,9 @@
     }
     if (kept) {
       try {
-        await keyStore.promote();
+        await keyStore.promote(pair.publicKey);
         state.stored = await keyStore.load();
-        return show('result', 'New key created and kept in this browser. New messages are encrypted to it. Messages stored before now can no longer be opened. Fetch the messages from your vault again for a new reading link.', false);
+        return show('result', 'New key created and kept in this browser. New messages are encrypted to it. If this browser had your previous key, it keeps it, so older messages still open here. Fetch the messages from your vault again for a new reading link.', false);
       } catch (_) { /* fall through: show the key */ }
     }
     show('result', 'New key created, but this browser could not keep it. Save this key now, like a password; it is shown only once: ' + pair.privateKey, true);

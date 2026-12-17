@@ -88,7 +88,7 @@
         }
         throw failure;
       }
-      if (newKey && saved) { try { await keyStore.promote(); } catch (_) { saved = false; } }
+      if (newKey && saved) { try { await keyStore.promote(newKey.publicKey); } catch (_) { saved = false; } }
       ticket = grant.ticket; $('connect-form').hidden = true;
       if (newKey) { $('backup-key').textContent = newKey.privateKey; $('backup-continue').textContent = saved ? 'Skip' : 'I saved my key'; $('backup').hidden = false; }
       else await pairing();

@@ -1,4 +1,4 @@
-Source: wa2agent service, main branch, commit acc7ab16 (17 December 2026).
+Source: wa2agent service, main branch, commit 2d736919 (17 December 2026).
 Connector: upstream wacli (https://github.com/openclaw/wacli) at commit
 60ba4e5dcc70c884b970ff3d0661cfd1553c0163, with these patches applied in order:
 
